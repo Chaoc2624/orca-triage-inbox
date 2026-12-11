@@ -207,6 +207,94 @@ export interface ReplyDetailResult {
   error?: string
 }
 
+export type WorklogKind = 'session' | 'decision' | 'todo'
+export type WorklogSource = 'live' | 'completed' | 'history'
+
+export interface WorklogCommit {
+  sha: string
+  subject: string
+  at: number
+}
+
+export interface WorklogEntry {
+  id: string
+  /** Local calendar date YYYY-MM-DD. */
+  date: string
+  at: number
+  project: string
+  workspace: string
+  workspaceId?: string
+  branch?: string | null
+  agent: string
+  sessionId?: string
+  title: string
+  summary: string
+  kind: WorklogKind
+  source: WorklogSource
+  commits?: WorklogCommit[]
+  messageCount?: number
+  totalTokens?: number
+}
+
+export interface WorklogDaySummary {
+  date: string
+  count: number
+  projects: string[]
+}
+
+export interface WorklogSnapshot {
+  entries: WorklogEntry[]
+  days: WorklogDaySummary[]
+  projects: string[]
+  agents: string[]
+  refreshedAt: number
+}
+
+export type TodoStatus = 'backlog' | 'todo' | 'doing' | 'done'
+export type TodoPriority = 'low' | 'medium' | 'high'
+
+export interface TodoItem {
+  id: string
+  title: string
+  notes: string
+  status: TodoStatus
+  priority: TodoPriority
+  workspaceId?: string | null
+  workspaceName?: string | null
+  project?: string | null
+  labels: string[]
+  linkedSessionId?: string | null
+  linkedAgent?: string | null
+  createdAt: number
+  updatedAt: number
+  completedAt?: number | null
+}
+
+export interface TodoWorkspaceOption {
+  id: string
+  name: string
+  project: string
+  kind: string
+}
+
+export interface TodoSnapshot {
+  items: TodoItem[]
+  workspaces: TodoWorkspaceOption[]
+  agents: string[]
+  updatedAt: number
+}
+
+export interface TodoMutationResult {
+  ok: boolean
+  message?: string
+  item?: TodoItem
+  snapshot?: TodoSnapshot
+}
+
+export interface TodoDispatchResult extends TodoMutationResult {
+  terminalId?: string
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'board.get': {
@@ -257,8 +345,65 @@ declare module 'orca' {
       input: { batchId: string }
       output: ActionResult
     }
+    'worklog.get': {
+      input: { days?: number; refresh?: boolean }
+      output: WorklogSnapshot
+    }
+    'worklog.openSession': {
+      input: { entryId: string }
+      output: ActionResult
+    }
+    'worklog.exportMarkdown': {
+      input: { date?: string; spanDays?: number; project?: string }
+      output: { ok: boolean; markdown: string }
+    }
+    'todo.get': {
+      input: { refresh?: boolean }
+      output: TodoSnapshot
+    }
+    'todo.create': {
+      input: {
+        title: string
+        notes?: string
+        priority?: TodoPriority
+        status?: TodoStatus
+        workspaceId?: string | null
+        workspaceName?: string | null
+        project?: string | null
+        labels?: string[]
+      }
+      output: TodoMutationResult
+    }
+    'todo.update': {
+      input: {
+        id: string
+        title?: string
+        notes?: string
+        status?: TodoStatus
+        priority?: TodoPriority
+        workspaceId?: string | null
+        workspaceName?: string | null
+        project?: string | null
+        labels?: string[]
+      }
+      output: TodoMutationResult
+    }
+    'todo.delete': {
+      input: { id: string }
+      output: TodoMutationResult
+    }
+    'todo.dispatch': {
+      input: { id: string; workspaceId: string; agent: string }
+      output: TodoDispatchResult
+    }
+    'hub.open': {
+      input: { view?: 'worklog' | 'todos' | 'board' }
+      output: { ok: boolean; message?: string }
+    }
   }
   interface PluginPanelEvents {
     'board.changed': BoardSnapshot
+    'worklog.changed': WorklogSnapshot
+    'todo.changed': TodoSnapshot
   }
 }

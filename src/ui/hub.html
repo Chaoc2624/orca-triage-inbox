@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Orca Board Pro — 大看板</title>
+    <link rel="stylesheet" href="./app.css" />
+  </head>
+  <body class="mode-hub">
+    <div class="shell">
+      <header class="hub-header">
+        <div class="hub-brand">
+          <h1 class="hub-title">Orca Board Pro</h1>
+          <div class="mode-switch" role="tablist" aria-label="大看板视图">
+            <button class="mode-btn active" type="button" data-hub-view="worklog" role="tab" aria-selected="true">
+              按天工作日志
+            </button>
+            <button class="mode-btn" type="button" data-hub-view="todos" role="tab" aria-selected="false">
+              待办派单看板
+            </button>
+          </div>
+        </div>
+
+        <div class="hub-stats">
+          <span class="badge badge-warning" id="hub-stat-review">待审 <span id="hub-odo-review"></span></span>
+          <span class="badge badge-accent" id="hub-stat-working">运行 <span id="hub-odo-working"></span></span>
+          <button id="hub-refresh-btn" class="icon-btn" type="button" title="立即刷新" aria-label="立即刷新">
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7" />
+              <path d="M13.5 2.5v3h-3" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <main class="hub-main">
+        <!-- View 1: Daily / Weekly Worklog -->
+        <section id="hub-worklog" class="hub-container">
+          <div id="week-strip" class="week-strip" role="group" aria-label="近 7 天工作概览"></div>
+
+          <div class="hub-toolbar">
+            <div class="hub-filters">
+              <div class="mode-switch" id="span-switch">
+                <button class="mode-btn active" type="button" data-span="1">单日</button>
+                <button class="mode-btn" type="button" data-span="3">近 3 天</button>
+                <button class="mode-btn" type="button" data-span="7">近 7 天</button>
+              </div>
+              <select id="wl-project-filter" class="select-input" style="flex:none;width:150px;" aria-label="按项目筛选">
+                <option value="__all__">全部项目</option>
+              </select>
+              <select id="wl-agent-filter" class="select-input" style="flex:none;width:130px;" aria-label="按 Agent 筛选">
+                <option value="__all__">全部 Agent</option>
+              </select>
+            </div>
+            <button id="hub-export-md" class="btn btn-solid-accent" type="button">复制 Markdown 日报</button>
+          </div>
+
+          <div id="hub-worklog-body" class="day-section"></div>
+        </section>
+
+        <!-- View 2: 4-Column Todo & Agent Dispatch Kanban -->
+        <section id="hub-todos" class="hub-container" hidden>
+          <form id="hub-create-todo-form" class="create-todo-panel">
+            <input
+              id="hub-todo-title"
+              class="text-input"
+              type="text"
+              placeholder="待办任务标题（必填）…"
+              autocomplete="off"
+              required
+            />
+            <input
+              id="hub-todo-notes"
+              class="text-input"
+              type="text"
+              placeholder="补充说明 / 派给 Agent 时的上下文（可选）…"
+              autocomplete="off"
+            />
+            <select id="hub-todo-priority" class="select-input" style="flex:none;height:32px;" aria-label="优先级">
+              <option value="medium">普通优先级</option>
+              <option value="high">高优先级</option>
+              <option value="low">低优先级</option>
+            </select>
+            <select id="hub-todo-workspace" class="select-input" style="flex:none;height:32px;" aria-label="默认工作区">
+              <option value="">不限工作区</option>
+            </select>
+            <button class="btn btn-solid-accent" type="submit" style="height:32px;">+ 新建待办</button>
+          </form>
+
+          <div class="hub-toolbar">
+            <div class="hub-filters">
+              <input
+                id="hub-todo-search"
+                class="search-input"
+                style="flex:none;width:220px;"
+                type="search"
+                placeholder="筛选待办标题、项目…"
+                autocomplete="off"
+              />
+              <select id="hub-todo-project-filter" class="select-input" style="flex:none;width:150px;" aria-label="按项目筛选待办">
+                <option value="__all__">全部项目</option>
+              </select>
+            </div>
+            <span id="hub-todo-summary" class="card-time"></span>
+          </div>
+
+          <div id="kanban-grid" class="kanban-grid"></div>
+        </section>
+      </main>
+    </div>
+
+    <div id="toast-dock" class="toast-dock" aria-live="polite"></div>
+
+    <script type="module" src="./hub.ts"></script>
+  </body>
+</html>

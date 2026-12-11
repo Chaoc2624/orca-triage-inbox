@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Orca Board Pro</title>
+    <link rel="stylesheet" href="./app.css" />
+  </head>
+  <body class="mode-panel">
+    <div class="shell">
+      <header class="topbar">
+        <div class="mode-switch" role="tablist" aria-label="面板视图">
+          <button class="mode-btn active" type="button" data-mode="review" role="tab" aria-selected="true">
+            <span>审查</span>
+          </button>
+          <button class="mode-btn" type="button" data-mode="worklog" role="tab" aria-selected="false">
+            <span>日志</span>
+          </button>
+          <button class="mode-btn" type="button" data-mode="todos" role="tab" aria-selected="false">
+            <span>待办</span>
+          </button>
+        </div>
+        <div class="topbar-actions">
+          <button id="density-btn" class="ghost-btn" type="button" title="切换标准态或紧凑态">标准</button>
+          <button id="open-hub-btn" class="icon-btn" type="button" title="打开全屏大看板" aria-label="打开全屏大看板">
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M9.5 2.5h4v4M13.5 2.5 9 7M6.5 13.5h-4v-4M2.5 13.5 7 9" />
+            </svg>
+          </button>
+          <button id="refresh-btn" class="icon-btn" type="button" title="立即刷新" aria-label="立即刷新">
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7" />
+              <path d="M13.5 2.5v3h-3" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Mode 1: Review Board (persistent search/filter/tabs so Odometer transitions never reset) -->
+      <section id="view-review" class="shell" style="flex: 1 1 auto;">
+        <div class="controls-row">
+          <input
+            id="review-search"
+            class="search-input"
+            type="search"
+            placeholder="搜索议题、Bot…"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <select id="review-workspace" class="select-input" aria-label="筛选工作区">
+            <option value="__all__">全部工作区</option>
+          </select>
+        </div>
+
+        <nav class="tabbar" role="tablist" aria-label="审查分类">
+          <button class="tab-btn active" type="button" data-tab="review" role="tab" aria-selected="true">
+            <span>待审</span>
+            <span id="odo-review" class="tab-count"></span>
+          </button>
+          <button class="tab-btn" type="button" data-tab="working" role="tab" aria-selected="false">
+            <span>进行中</span>
+            <span id="odo-working" class="tab-count"></span>
+          </button>
+          <button class="tab-btn" type="button" data-tab="snoozed" role="tab" aria-selected="false">
+            <span>暂缓</span>
+            <span id="odo-snoozed" class="tab-count"></span>
+          </button>
+          <button class="tab-btn" type="button" data-tab="done" role="tab" aria-selected="false">
+            <span>已完成</span>
+            <span id="odo-done" class="tab-count"></span>
+          </button>
+        </nav>
+
+        <div id="review-list" class="scroll-pane"></div>
+      </section>
+
+      <!-- Mode 2: Daily Worklog Mini View -->
+      <section id="view-worklog" class="shell" style="flex: 1 1 auto;" hidden>
+        <div class="day-pills" id="wl-range-pills">
+          <button class="day-pill active" type="button" data-wl-range="today">今天</button>
+          <button class="day-pill" type="button" data-wl-range="yesterday">昨天</button>
+          <button class="day-pill" type="button" data-wl-range="week">近 7 天</button>
+          <button class="day-pill" type="button" id="wl-copy-btn" style="margin-left: auto;">复制日报</button>
+        </div>
+        <div id="worklog-list" class="scroll-pane"></div>
+      </section>
+
+      <!-- Mode 3: Lightweight Todo & Agent Dispatch Mini View -->
+      <section id="view-todos" class="shell" style="flex: 1 1 auto;" hidden>
+        <form id="todo-quick-form" class="quick-add-form">
+          <input
+            id="todo-quick-input"
+            class="text-input"
+            type="text"
+            placeholder="快速添加待办，回车创建…"
+            autocomplete="off"
+          />
+          <button class="btn btn-solid-accent" type="submit" style="height: 32px; flex-shrink: 0;">添加</button>
+        </form>
+        <div id="todo-list" class="scroll-pane"></div>
+      </section>
+    </div>
+
+    <!-- Fixed bottom-right toast dock (0px layout shift!) -->
+    <div id="toast-dock" class="toast-dock" aria-live="polite"></div>
+
+    <script type="module" src="./panel.ts"></script>
+  </body>
+</html>

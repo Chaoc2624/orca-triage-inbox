@@ -753,3 +753,114 @@ test('merges cross-Bot Needs you items, protects them from clearNonBlocking, hig
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
+
+test('worklog auto-captures completions, backfills history, exports markdown, and todo.dispatch launches agent & opens hub', async () => {
+  const now = Date.now()
+  const tmpWs = mkdtempSync(path.join(tmpdir(), 'orca-board-hub-'))
+  try {
+    const sessionsRef: { list: LiveSession[] } = {
+      list: [
+        {
+          id: 's-finish',
+          kind: 'chat',
+          agent: 'antigravity',
+          rawState: 'done',
+          worktreeId: 'wt-main',
+          workspace: 'orca-board',
+          repo: 'orca-triage-inbox',
+          paneKey: 'p-1',
+          title: '实现三合一工作日志',
+          lastAssistantMessage: '按天日志与待办派单已完成并通过单测。',
+          updatedAt: now
+        }
+      ]
+    }
+    const cli = makeMockCli(sessionsRef)
+    workerModule.__setCliAdapterForTests(cli)
+
+    const host = mockHost({
+      settings: { seedExistingDoneOnFirstRun: false },
+      results: {
+        'workspace.readContext': { workspaceId: 'wt-main', branch: 'main', displayName: 'orca-board', terminals: [] },
+        'workspace.list': {
+          workspaces: [
+            { id: 'wt-main', kind: 'worktree', name: 'orca-board', project: 'orca-triage-inbox', path: tmpWs, branch: 'main', hostId: 'local' }
+          ],
+          truncated: false
+        },
+        'agent.listSessions': {
+          sessions: [
+            {
+              sessionId: 'hist-1',
+              agent: 'codex',
+              title: '昨日历史性能优化',
+              workspaceId: 'wt-main',
+              hostId: 'local',
+              branch: 'main',
+              createdAt: now - 25 * 3600_000,
+              updatedAt: now - 24 * 3600_000,
+              messageCount: 12,
+              totalTokens: 8400,
+              running: false
+            }
+          ],
+          truncated: false
+        },
+        'agent.launch': { terminalId: 'term-dispatched-1' },
+        'editor.open': { opened: true }
+      }
+    })
+
+    const worker = await mountWorker(workerModule, { host })
+    await worker.request('board.get', { refresh: true })
+
+    // 1. Completing a review card writes it into today's worklog automatically.
+    const doneRes = await worker.request('card.complete', { id: 's-finish' })
+    assert.equal(doneRes.ok, true)
+
+    // 2. worklog.get merges history backfill with today's completed item.
+    const wl = await worker.request('worklog.get', { days: 7, refresh: true })
+    assert.ok(wl.entries.some((e) => e.sessionId === 's-finish' && e.source === 'completed'))
+    assert.ok(wl.entries.some((e) => e.sessionId === 'hist-1' && e.source === 'history'))
+
+    const md = await worker.request('worklog.exportMarkdown', { spanDays: 7 })
+    assert.equal(md.ok, true)
+    assert.ok(md.markdown.includes('实现三合一工作日志'))
+    assert.ok(md.markdown.includes('昨日历史性能优化'))
+
+    // 3. Todo create -> dispatch via agent.launch -> mark done -> auto-records in worklog.
+    const created = await worker.request('todo.create', {
+      title: '给大看板增加快捷键',
+      notes: '支持左右方向键切天',
+      priority: 'high',
+      workspaceId: 'wt-main'
+    })
+    assert.equal(created.ok, true)
+    assert.equal(created.item?.status, 'todo')
+
+    const dispatched = await worker.request('todo.dispatch', {
+      id: created.item!.id,
+      workspaceId: 'wt-main',
+      agent: 'codex'
+    })
+    assert.equal(dispatched.ok, true)
+    assert.equal(dispatched.terminalId, 'term-dispatched-1')
+    assert.equal(dispatched.item?.status, 'doing')
+    assert.equal(host.callsOf('agent.launch').length, 1)
+
+    const completedTodo = await worker.request('todo.update', { id: created.item!.id, status: 'done' })
+    assert.equal(completedTodo.ok, true)
+    const wlAfterTodo = await worker.request('worklog.get', { days: 7 })
+    assert.ok(wlAfterTodo.entries.some((e) => e.kind === 'todo' && e.title === '给大看板增加快捷键'))
+
+    // 4. hub.open creates the hidden placeholder file and invokes editor.open.
+    const hubRes = await worker.request('hub.open', {})
+    assert.equal(hubRes.ok, true)
+    assert.equal(host.callsOf('editor.open').length, 1)
+
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    rmSync(tmpWs, { recursive: true, force: true })
+  }
+})

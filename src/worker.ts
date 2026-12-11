@@ -4,7 +4,8 @@
 // - Sub-millisecond hot panel reads + persisted view cache hydration (`board-view-cache-v1`) + async SWR
 // - One-time read-only migration from legacy `ahang008.review-board` (NEVER writes to legacy directory)
 // - First-class Snooze, non-blocking batch clear + 60s Undo, and `(sessionId, replyHash)` full-reply cache
-import { existsSync, readFileSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -20,6 +21,12 @@ import type {
   RecentArrivalsView,
   ReplyDetailResult,
   SnoozeModeSetting,
+  TodoDispatchResult,
+  TodoMutationResult,
+  TodoSnapshot,
+  TodoWorkspaceOption,
+  WorklogCommit,
+  WorklogSnapshot,
   WorkspaceScopeSetting
 } from './protocol'
 import { bareSessionId, createOrcaCliAdapter, type ListSessionsOptions, type OrcaCliAdapter } from './orcaCli'
@@ -42,9 +49,66 @@ import {
   type PersistedReviewStore,
   type StoredSessionRecord
 } from './state'
+import {
+  buildTodoPrompt,
+  createTodo,
+  deleteTodo,
+  emptyTodoStore,
+  markTodoDispatched,
+  normalizeTodoStore,
+  sortTodos,
+  updateTodo,
+  type PersistedTodoStore
+} from './todos'
+import {
+  buildWorklogSnapshot,
+  emptyWorklogStore,
+  mergeHistorySessions,
+  normalizeWorklogStore,
+  recordDecisionToWorklog,
+  recordSessionToWorklog,
+  recordTodoDoneToWorklog,
+  renderWorklogMarkdown,
+  type PersistedWorklogStore,
+  type WorkspaceMeta
+} from './worklog'
 
 export const STORE_KEY = 'triage-store-v2'
 export const VIEW_CACHE_KEY = 'board-view-cache-v1'
+export const WORKLOG_STORE_KEY = 'worklog-store-v1'
+export const TODO_STORE_KEY = 'todo-store-v1'
+
+const HUB_RELATIVE_PATH = '.orca-board/OrcaBoard'
+const HISTORY_SYNC_INTERVAL_MS = 3 * 60 * 1000
+const DEFAULT_DISPATCH_AGENTS = ['antigravity', 'codex', 'claude', 'cursor', 'opencode'] as const
+const RESUMABLE_AGENTS = new Set([
+  'claude',
+  'codebuddy',
+  'codex',
+  'qoder',
+  'qoder-cn',
+  'qwen-code',
+  'gemini',
+  'antigravity',
+  'opencode',
+  'opencode2',
+  'pi',
+  'mimo-code',
+  'droid',
+  'grok',
+  'devin',
+  'omp',
+  'prime-agent',
+  'copilot',
+  'cursor',
+  'kimi',
+  'muse',
+  'zcode',
+  'dsh',
+  'jcode',
+  'kiro',
+  'hermes'
+])
 
 const POLL_VISIBLE_MS = 15_000
 const POLL_HIDDEN_MS = 45_000
@@ -162,6 +226,11 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   let storeLoaded = false
   let cachedStore: PersistedReviewStore = emptyStore()
+  let worklogLoaded = false
+  let cachedWorklog: PersistedWorklogStore = emptyWorklogStore()
+  let lastHistorySyncAt = 0
+  let todoLoaded = false
+  let cachedTodos: PersistedTodoStore = emptyTodoStore()
   let liveSessions: LiveSession[] = []
   let liveNeedsYouItems: NeedsYouItem[] = []
   let knownNeedsYouIds = new Set<string>()
@@ -220,6 +289,197 @@ export default function activate(orca: OrcaWorkerApi): void {
     cachedStore = normalizeStore(raw)
     storeLoaded = true
     return cachedStore
+  }
+
+  async function ensureWorklogLoaded(): Promise<PersistedWorklogStore> {
+    if (worklogLoaded) return cachedWorklog
+    const raw = await orca.storage.get(WORKLOG_STORE_KEY)
+    cachedWorklog = normalizeWorklogStore(raw)
+    worklogLoaded = true
+    return cachedWorklog
+  }
+
+  async function ensureTodosLoaded(): Promise<PersistedTodoStore> {
+    if (todoLoaded) return cachedTodos
+    const raw = await orca.storage.get(TODO_STORE_KEY)
+    cachedTodos = normalizeTodoStore(raw)
+    todoLoaded = true
+    return cachedTodos
+  }
+
+  async function persistWorklog(store: PersistedWorklogStore): Promise<void> {
+    cachedWorklog = store
+    await enqueuePersist(async () => {
+      await orca.storage.set(WORKLOG_STORE_KEY, store as unknown as Record<string, never>)
+    })
+  }
+
+  async function persistTodos(store: PersistedTodoStore): Promise<void> {
+    cachedTodos = store
+    await enqueuePersist(async () => {
+      await orca.storage.set(TODO_STORE_KEY, store as unknown as Record<string, never>)
+    })
+  }
+
+  function readRecentGitCommits(repoPath: string | null | undefined, sinceMs: number): Promise<WorklogCommit[]> {
+    if (!repoPath || !existsSync(repoPath) || isTestAdapter) return Promise.resolve([])
+    const sinceSec = Math.floor(Math.max(0, sinceMs) / 1000)
+    return new Promise((resolve) => {
+      execFile(
+        'git',
+        ['-C', repoPath, 'log', `--since=@${sinceSec}`, '-n', '5', '--pretty=format:%h\t%ct\t%s'],
+        { timeout: 2500, maxBuffer: 512 * 1024 },
+        (err, stdout) => {
+          if (err || !stdout?.trim()) {
+            resolve([])
+            return
+          }
+          const commits: WorklogCommit[] = []
+          for (const line of stdout.trim().split(/\r?\n/)) {
+            const [sha, secRaw, ...subjParts] = line.split('\t')
+            const subject = subjParts.join('\t').trim()
+            const sec = Number(secRaw)
+            if (sha && subject) {
+              commits.push({ sha: sha.trim(), subject, at: Number.isFinite(sec) ? sec * 1000 : Date.now() })
+            }
+          }
+          resolve(commits)
+        }
+      )
+    })
+  }
+
+  async function listHostWorkspaces(): Promise<
+    { id: string; name: string; project: string; kind: string; path: string; branch: string | null }[]
+  > {
+    try {
+      const listed = await orca.host.call('workspace.list')
+      return (listed.workspaces ?? []).map((w) => ({
+        id: w.id,
+        name: w.name,
+        project: (w.project || w.name || '').trim(),
+        kind: w.kind,
+        path: w.path,
+        branch: w.branch
+      }))
+    } catch {
+      return []
+    }
+  }
+
+  async function syncHistoryIntoWorklog(force = false): Promise<WorklogSnapshot> {
+    await ensureWorklogLoaded()
+    const now = Date.now()
+    let store = cachedWorklog
+    let changed = false
+
+    const shouldSyncHistory = force || lastHistorySyncAt === 0 || now - lastHistorySyncAt >= HISTORY_SYNC_INTERVAL_MS
+    if (shouldSyncHistory) {
+      lastHistorySyncAt = now
+      const workspaces = await listHostWorkspaces()
+      const wsMap = new Map<string, WorkspaceMeta>()
+      for (const w of workspaces) {
+        wsMap.set(w.id, { id: w.id, name: w.name, project: w.project, branch: w.branch, path: w.path })
+      }
+      try {
+        const hist = await orca.host.call('agent.listSessions', { limit: 200 })
+        if (hist && Array.isArray(hist.sessions)) {
+          const merged = mergeHistorySessions(store, hist.sessions, wsMap, now, 14)
+          store = merged.store
+          if (merged.changed) changed = true
+        }
+      } catch {
+        // Ignore when host does not expose agent.listSessions or in mock tests without history stub.
+      }
+      // Also fold live sessions that already produced a real reply today.
+      for (const s of liveSessions) {
+        if (!s.lastAssistantMessage?.trim()) continue
+        const wsMeta = s.worktreeId ? wsMap.get(s.worktreeId) : undefined
+        const res = recordSessionToWorklog(store, s, 'live', now, undefined, wsMeta?.branch ?? null)
+        store = res.store
+        if (res.changed) changed = true
+      }
+    }
+
+    if (changed) {
+      await persistWorklog(store)
+      const snap = buildWorklogSnapshot(store, now, 14)
+      orca.panels.post('worklog.changed', snap)
+      return snap
+    }
+    return buildWorklogSnapshot(store, now, 14)
+  }
+
+  async function buildTodoSnapshotView(): Promise<TodoSnapshot> {
+    await ensureTodosLoaded()
+    const workspaces = await listHostWorkspaces()
+    const wsOptions: TodoWorkspaceOption[] = workspaces.map((w) => ({
+      id: w.id,
+      name: w.name,
+      project: w.project,
+      kind: w.kind
+    }))
+    const agentSet = new Set<string>(DEFAULT_DISPATCH_AGENTS)
+    for (const s of liveSessions) {
+      if (s.agent) agentSet.add(s.agent)
+    }
+    return {
+      items: sortTodos(Object.values(cachedTodos.items)),
+      workspaces: wsOptions,
+      agents: [...agentSet],
+      updatedAt: Date.now()
+    }
+  }
+
+  function ensureGitExcludeForHub(repoRoot: string): void {
+    try {
+      const gitDir = path.join(repoRoot, '.git')
+      if (!existsSync(gitDir)) return
+      let excludePath = path.join(gitDir, 'info', 'exclude')
+      // Worktrees have a `.git` file pointing to `gitdir: ...`.
+      if (!existsSync(excludePath)) {
+        const statText = readFileSync(gitDir, 'utf8')
+        const m = statText.match(/^gitdir:\s*(.+)$/m)
+        if (m) {
+          const resolvedGitDir = path.resolve(repoRoot, m[1].trim())
+          excludePath = path.join(resolvedGitDir, 'info', 'exclude')
+        }
+      }
+      const parentDir = path.dirname(excludePath)
+      if (!existsSync(parentDir)) mkdirSync(parentDir, { recursive: true })
+      const current = existsSync(excludePath) ? readFileSync(excludePath, 'utf8') : ''
+      if (!current.includes('.orca-board/')) {
+        appendFileSync(excludePath, `${current && !current.endsWith('\n') ? '\n' : ''}.orca-board/\n`, 'utf8')
+      }
+    } catch {
+      // Non-git folder or read-only gitdir; ignore safely.
+    }
+  }
+
+  async function openHubInEditor(): Promise<{ ok: boolean; message?: string }> {
+    const workspaces = await listHostWorkspaces()
+    const target =
+      (focusedWorkspaceId ? workspaces.find((w) => w.id === focusedWorkspaceId) : undefined) ??
+      (focusedWorkspace ? workspaces.find((w) => w.name === focusedWorkspace) : undefined) ??
+      workspaces.find((w) => Boolean(w.path && existsSync(w.path))) ??
+      workspaces[0]
+
+    if (!target || !target.path) {
+      return { ok: false, message: '请先在 Orca 中打开至少一个工作区，再打开全屏大看板' }
+    }
+
+    try {
+      const root = target.path.replace(/[\\/]+$/, '')
+      ensureGitExcludeForHub(root)
+      const hubFull = path.join(root, HUB_RELATIVE_PATH)
+      const hubDir = path.dirname(hubFull)
+      if (!existsSync(hubDir)) mkdirSync(hubDir, { recursive: true })
+      if (!existsSync(hubFull)) writeFileSync(hubFull, '', 'utf8')
+      await orca.host.call('editor.open', { workspaceId: target.id, path: HUB_RELATIVE_PATH })
+      return { ok: true }
+    } catch (err) {
+      return { ok: false, message: `打开全屏大看板失败：${(err as Error).message}` }
+    }
   }
 
   async function readSettings(): Promise<BoardSettingsView & { seedExistingDoneOnFirstRun: boolean }> {
@@ -781,6 +1041,23 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
+    if (reconciled.newlyInReview.length > 0 && !isTestAdapter) {
+      void ensureWorklogLoaded().then(async () => {
+        let wl = cachedWorklog
+        let wlChanged = false
+        for (const s of reconciled.newlyInReview) {
+          if (!s.lastAssistantMessage?.trim()) continue
+          const res = recordSessionToWorklog(wl, s, 'live', now)
+          wl = res.store
+          if (res.changed) wlChanged = true
+        }
+        if (wlChanged) {
+          await persistWorklog(wl)
+          orca.panels.post('worklog.changed', buildWorklogSnapshot(wl, Date.now(), 14))
+        }
+      })
+    }
+
     const nextBuild = buildCards(cachedStore, liveSessions, fullSettings.hiddenWorkspaces, activeNeedsYou)
     trackBucketArrivals(nextBuild.cards, now)
 
@@ -915,8 +1192,33 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (session.rawState === 'blocked' || session.rawState === 'waiting') {
       return { ok: false, message: '该对话正在等你拍板处理，请先点「去处理」回复或放行' }
     }
-    const nextStore = markCardDone(cachedStore, session, Date.now())
+    const now = Date.now()
+    const nextStore = markCardDone(cachedStore, session, now)
     const snapshot = await commitUserMutation(nextStore)
+
+    // Record completion into daily worklog and auto-complete any linked dispatched todo.
+    await ensureWorklogLoaded()
+    const workspaces = await listHostWorkspaces()
+    const matchedWs = workspaces.find((w) => w.id === session.worktreeId || w.name === session.workspace)
+    const commits = await readRecentGitCommits(matchedWs?.path, now - 6 * 60 * 60 * 1000)
+    const wlRes = recordSessionToWorklog(cachedWorklog, session, 'completed', now, commits, matchedWs?.branch ?? null)
+    if (wlRes.changed) {
+      await persistWorklog(wlRes.store)
+      orca.panels.post('worklog.changed', buildWorklogSnapshot(wlRes.store, now, 14))
+    }
+
+    await ensureTodosLoaded()
+    const linkedTodo = Object.values(cachedTodos.items).find(
+      (t) => t.status === 'doing' && t.linkedSessionId && bareSessionId(t.linkedSessionId) === bareSessionId(session.id)
+    )
+    if (linkedTodo) {
+      const tRes = updateTodo(cachedTodos, { id: linkedTodo.id, status: 'done' }, now)
+      if (tRes.item) {
+        await persistTodos(tRes.store)
+        orca.panels.post('todo.changed', await buildTodoSnapshotView())
+      }
+    }
+
     return { ok: true, message: '已确认完成', snapshot }
   })
 
@@ -1233,6 +1535,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     const snapshot = await commitUserMutation(nextStore)
+
+    await ensureWorklogLoaded()
+    const wlDecision = recordDecisionToWorklog(cachedWorklog, item, text, now)
+    if (wlDecision.changed) {
+      await persistWorklog(wlDecision.store)
+      orca.panels.post('worklog.changed', buildWorklogSnapshot(wlDecision.store, now, 14))
+    }
+
     if (!isTestAdapter && !disposed) {
       if (postAnswerRefreshTimer) clearTimeout(postAnswerRefreshTimer)
       postAnswerRefreshTimer = setTimeout(() => {
@@ -1259,6 +1569,184 @@ export default function activate(orca: OrcaWorkerApi): void {
       putCachedReplyDetail(id, replyHash, res.text)
     }
     return { ...res, cached: false }
+  })
+
+  orca.panels.handle('worklog.get', async (input): Promise<WorklogSnapshot> => {
+    const days = input?.days ?? 14
+    if (!input?.refresh && !isTestAdapter) {
+      await ensureWorklogLoaded()
+      const fastSnap = buildWorklogSnapshot(cachedWorklog, Date.now(), days)
+      void syncHistoryIntoWorklog(false).catch(() => undefined)
+      return fastSnap
+    }
+    const snap = await syncHistoryIntoWorklog(Boolean(input?.refresh))
+    if (days !== 14) {
+      return buildWorklogSnapshot(cachedWorklog, Date.now(), days)
+    }
+    return snap
+  })
+
+  orca.panels.handle('worklog.openSession', async ({ entryId }): Promise<ActionResult> => {
+    await ensureWorklogLoaded()
+    const entry = cachedWorklog.entries[entryId]
+    if (!entry) return { ok: false, message: '该工作日志条目不存在' }
+
+    if (entry.sessionId) {
+      const liveHit = liveSessions.find((s) => bareSessionId(s.id) === bareSessionId(entry.sessionId))
+      if (liveHit) {
+        if ((liveHit.isBotChat ?? Boolean(liveHit.botName && !liveHit.ownerBotName)) && liveHit.botName) {
+          const focused = await cli.focusBotChat(liveHit.botName, liveHit.id)
+          if (focused.ok) return { ok: true }
+        }
+        const focused = await cli.focusSession(liveHit)
+        if (focused.ok) return focused
+      }
+      if (entry.workspaceId && RESUMABLE_AGENTS.has(entry.agent.toLowerCase())) {
+        try {
+          await orca.host.call('agent.resume', {
+            workspaceId: entry.workspaceId,
+            agent: entry.agent.toLowerCase() as never,
+            sessionId: bareSessionId(entry.sessionId)
+          })
+          return { ok: true, message: `已恢复历史会话：${entry.title}` }
+        } catch (err) {
+          orca.log(`agent.resume failed for ${entry.sessionId}: ${(err as Error).message}`)
+        }
+      }
+    }
+
+    if (entry.workspaceId) {
+      try {
+        await orca.host.call('workspace.open', { workspaceId: entry.workspaceId })
+        return { ok: true, message: `已打开工作区「${entry.workspace}」` }
+      } catch (err) {
+        return { ok: false, message: `打开工作区失败：${(err as Error).message}` }
+      }
+    }
+    return { ok: false, message: '该日志条目未绑定可跳转的对话或工作区' }
+  })
+
+  orca.panels.handle('worklog.exportMarkdown', async (input) => {
+    await ensureWorklogLoaded()
+    const entries = Object.values(cachedWorklog.entries)
+    return {
+      ok: true,
+      markdown: renderWorklogMarkdown(entries, {
+        date: input?.date,
+        spanDays: input?.spanDays ?? 1,
+        project: input?.project,
+        now: Date.now()
+      })
+    }
+  })
+
+  orca.panels.handle('todo.get', async (): Promise<TodoSnapshot> => {
+    return buildTodoSnapshotView()
+  })
+
+  orca.panels.handle('todo.create', async (input): Promise<TodoMutationResult> => {
+    await ensureTodosLoaded()
+    const now = Date.now()
+    try {
+      let workspaceName = input.workspaceName ?? null
+      let project = input.project ?? null
+      if (input.workspaceId && (!workspaceName || !project)) {
+        const ws = (await listHostWorkspaces()).find((w) => w.id === input.workspaceId)
+        if (ws) {
+          workspaceName = workspaceName || ws.name
+          project = project || ws.project
+        }
+      }
+      const created = createTodo(cachedTodos, { ...input, workspaceName, project }, now)
+      await persistTodos(created.store)
+      const snapshot = await buildTodoSnapshotView()
+      orca.panels.post('todo.changed', snapshot)
+      return { ok: true, item: created.item, snapshot }
+    } catch (err) {
+      return { ok: false, message: (err as Error).message || '创建待办失败' }
+    }
+  })
+
+  orca.panels.handle('todo.update', async (input): Promise<TodoMutationResult> => {
+    await ensureTodosLoaded()
+    const now = Date.now()
+    const updated = updateTodo(cachedTodos, input, now)
+    if (!updated.item) return { ok: false, message: '该待办不存在' }
+    await persistTodos(updated.store)
+    if (updated.completedNow) {
+      await ensureWorklogLoaded()
+      const wl = recordTodoDoneToWorklog(cachedWorklog, updated.item, now)
+      if (wl.changed) {
+        await persistWorklog(wl.store)
+        orca.panels.post('worklog.changed', buildWorklogSnapshot(wl.store, now, 14))
+      }
+    }
+    const snapshot = await buildTodoSnapshotView()
+    orca.panels.post('todo.changed', snapshot)
+    return { ok: true, item: updated.item, snapshot }
+  })
+
+  orca.panels.handle('todo.delete', async ({ id }): Promise<TodoMutationResult> => {
+    await ensureTodosLoaded()
+    const removed = deleteTodo(cachedTodos, id)
+    if (!removed.deleted) return { ok: false, message: '该待办不存在' }
+    await persistTodos(removed.store)
+    const snapshot = await buildTodoSnapshotView()
+    orca.panels.post('todo.changed', snapshot)
+    return { ok: true, snapshot }
+  })
+
+  orca.panels.handle('todo.dispatch', async ({ id, workspaceId, agent }): Promise<TodoDispatchResult> => {
+    await ensureTodosLoaded()
+    const target = cachedTodos.items[id]
+    if (!target) return { ok: false, message: '该待办不存在' }
+    const cleanWs = (workspaceId || '').trim()
+    const cleanAgent = (agent || '').trim() || 'antigravity'
+    if (!cleanWs) return { ok: false, message: '请先选择目标工作区' }
+
+    const ws = (await listHostWorkspaces()).find((w) => w.id === cleanWs)
+    try {
+      const launched = await orca.host.call('agent.launch', {
+        workspaceId: cleanWs,
+        agent: cleanAgent,
+        prompt: buildTodoPrompt(target)
+      })
+      const now = Date.now()
+      const next = markTodoDispatched(
+        cachedTodos,
+        id,
+        {
+          workspaceId: cleanWs,
+          workspaceName: ws?.name ?? target.workspaceName,
+          project: ws?.project ?? target.project,
+          agent: cleanAgent,
+          linkedSessionId: launched.terminalId
+        },
+        now
+      )
+      await persistTodos(next.store)
+      const snapshot = await buildTodoSnapshotView()
+      orca.panels.post('todo.changed', snapshot)
+      if (!isTestAdapter) scheduleDebouncedRefresh({ track: 'fast' })
+      return {
+        ok: true,
+        terminalId: launched.terminalId,
+        item: next.item ?? undefined,
+        snapshot,
+        message: `已派发给 ${cleanAgent} 在「${ws?.name || cleanWs}」执行`
+      }
+    } catch (err) {
+      return { ok: false, message: `派发给 Agent 失败：${(err as Error).message}` }
+    }
+  })
+
+  orca.panels.handle('hub.open', async () => {
+    return openHubInEditor()
+  })
+
+  orca.commands.register('open-hub', async () => {
+    const res = await openHubInEditor()
+    return res.ok ? '已打开 Orca Board Pro 全屏大看板' : res.message || '打开大看板失败'
   })
 
   orca.commands.register('refresh', async () => {
@@ -1306,6 +1794,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   if (!isTestAdapter) {
     enqueueCoalescedRefresh({ track: 'slow', forceOrchestration: true })
+    void syncHistoryIntoWorklog(false).catch(() => undefined)
   }
 
   activeStop = () => {

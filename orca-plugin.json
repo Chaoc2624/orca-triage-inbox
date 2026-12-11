@@ -2,9 +2,9 @@
   "manifestVersion": 2,
   "id": "triage-inbox",
   "name": "Orca Board Pro",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "icon": "assets/icon.png",
-  "description": "Orca Board Pro — 面向多工作区与多对话 Bot 的审查看板：统一融合全站 Needs you 拍板事项与原地交互、防回弹持久化游标、父子拓扑稳定排序与首屏零等待缓存。",
+  "description": "Orca Board Pro — 三合一 Agent 指挥中心：审查看板（Needs you 原地拍板 + 父子拓扑树 + 60fps 滚轮数字）、按天工作日志与轻量待办派单看板。",
   "license": "MIT",
   "repository": "https://github.com/Chaoc2624/orca-triage-inbox",
   "engines": {
@@ -23,8 +23,27 @@
           "viewBox": "0 0 256 256",
           "mode": "fill"
         },
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "src/ui/panel.html"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "workspace-hub",
+        "title": "Orca Board Pro",
+        "extensions": [
+          ".orcabord"
+        ],
+        "filenames": [
+          "OrcaBoard"
+        ],
+        "entry": "src/ui/hub.html"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "workspace-hub",
+        "title": "打开 Orca Board Pro 大看板",
+        "extension": ".orcabord"
       }
     ],
     "events": [
@@ -44,6 +63,10 @@
       {
         "id": "refresh",
         "title": "Orca Board Pro：立即刷新"
+      },
+      {
+        "id": "open-hub",
+        "title": "Orca Board Pro：打开全屏大看板"
       }
     ],
     "keybindings": [
@@ -150,6 +173,12 @@
     },
     {
       "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "history:read"
     },
     {
       "kind": "workspace:read"
