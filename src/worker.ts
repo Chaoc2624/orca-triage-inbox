@@ -462,10 +462,10 @@ export default function activate(orca: OrcaWorkerApi): void {
             }
           : {
               id: 'review-badge',
-              text: '审查看板',
+              text: 'Orca Board Pro',
               icon: 'check' as const,
               tone: 'success' as const,
-              tooltip: '当前没有待审查对话，点击打开审查看板',
+              tooltip: '当前没有待审查对话，点击打开 Orca Board Pro',
               visible: true
             }
 

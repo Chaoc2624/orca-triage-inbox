@@ -1,10 +1,10 @@
 {
   "manifestVersion": 2,
   "id": "triage-inbox",
-  "name": "审查看板 (Triage Inbox)",
-  "version": "0.4.0",
+  "name": "Orca Board Pro",
+  "version": "0.4.1",
   "icon": "assets/icon.png",
-  "description": "面向多工作区与多对话 Bot 的 Orca Triage Inbox 审查看板：统一融合全站 Needs you 拍板事项与原地交互、防回弹持久化游标、四栏分流与首屏零等待缓存。",
+  "description": "Orca Board Pro — 面向多工作区与多对话 Bot 的审查看板：统一融合全站 Needs you 拍板事项与原地交互、防回弹持久化游标、父子拓扑稳定排序与首屏零等待缓存。",
   "license": "MIT",
   "repository": "https://github.com/Chaoc2624/orca-triage-inbox",
   "engines": {
@@ -17,7 +17,7 @@
     "panels": [
       {
         "id": "triage-inbox",
-        "title": "审查看板",
+        "title": "Orca Board Pro",
         "icon": {
           "path": "M 28 142 H 70 A 12 12 0 0 1 82 154 V 164 A 18 18 0 0 0 100 182 H 156 A 18 18 0 0 0 174 164 V 154 A 12 12 0 0 1 186 142 H 228 A 12 12 0 0 1 240 154 V 192 A 40 40 0 0 1 200 232 H 56 A 40 40 0 0 1 16 192 V 154 A 12 12 0 0 1 28 142 Z M 68 24 H 188 A 24 24 0 0 1 212 48 V 102 A 24 24 0 0 1 188 126 H 68 A 24 24 0 0 1 44 102 V 48 A 24 24 0 0 1 68 24 Z M 96 66 L 116 86 L 158 44 L 174 60 L 116 118 L 80 82 Z",
           "viewBox": "0 0 256 256",
@@ -38,12 +38,12 @@
     "commands": [
       {
         "id": "toggle-sidebar",
-        "title": "审查看板 (Triage Inbox)：打开或收起右侧栏",
+        "title": "Orca Board Pro：打开或收起右侧栏",
         "action": "sidebar.right.toggle"
       },
       {
         "id": "refresh",
-        "title": "审查看板 (Triage Inbox)：立即刷新"
+        "title": "Orca Board Pro：立即刷新"
       }
     ],
     "keybindings": [
@@ -55,10 +55,10 @@
     "statusBarItems": [
       {
         "id": "review-badge",
-        "text": "审查看板",
+        "text": "Orca Board Pro",
         "icon": "layers",
         "tone": "neutral",
-        "tooltip": "点击打开或收起审查看板 (Triage Inbox)",
+        "tooltip": "点击打开或收起 Orca Board Pro",
         "command": "toggle-sidebar"
       }
     ],

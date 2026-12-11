@@ -1,4 +1,4 @@
-# 审查看板 (Triage Inbox) for Orca
+# Orca Board Pro
 
 面向多工作区与多对话 Bot 的 Orca 右侧栏审查看板插件（`chaoc2624.triage-inbox`），将所有待审回复、全站 `Needs you` 拍板事项与进行中的上下游协作统一收拢到一处。
 
@@ -22,7 +22,7 @@
 
 ## 安装方式
 
-通过 Orca CLI 直接从 GitHub 安装（或从 Orca 客户端插件商店搜索 `Triage Inbox`）：
+通过 Orca CLI 直接从 GitHub 安装（或从 Orca 客户端插件商店搜索 `Orca Board Pro`）：
 
 ```bash
 orca plugin install Chaoc2624/orca-triage-inbox
