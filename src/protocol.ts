@@ -1,0 +1,264 @@
+// Panel <-> Worker typed RPC and push-event contract for local.triage-inbox.
+export type RawAgentState = 'working' | 'blocked' | 'waiting' | 'done'
+export type ReviewBucket = 'review' | 'working' | 'snoozed' | 'done'
+export type WorkspaceScopeSetting = 'all' | 'focused'
+export type DensityMode = 'compact' | 'standard'
+export type SnoozeModeSetting = 'until_new_reply' | '2h' | 'tomorrow_9am'
+
+export interface SnoozeInfo {
+  mode: 'until_new_reply' | 'until_time'
+  snoozedAt: number
+  untilAt: number | null
+}
+
+export interface NeedsYouQuestionOption {
+  label: string
+  detail?: string
+}
+
+export interface NeedsYouQuestion {
+  prompt: string
+  options: NeedsYouQuestionOption[]
+  /** 0-based index of the recommended option, if any. */
+  recommended?: number | null
+  multi?: boolean
+}
+
+export interface NeedsYouItem {
+  /** Synthetic unique id (`item:<number>` or `item:<uid>`). */
+  id: string
+  number: number
+  uid: string
+  title: string
+  botName: string
+  botId?: string
+  chatId?: string
+  chatTitle?: string
+  /** Optional context/comment accompanying the Needs you decision request. */
+  context?: string
+  questions: NeedsYouQuestion[]
+  questionSummary?: string
+  updatedAt: number
+  version: number
+}
+
+export interface LiveSession {
+  id: string
+  kind: 'chat' | 'terminal'
+  agent: string
+  rawState: RawAgentState
+  worktreeId: string
+  workspace: string
+  repo: string
+  paneKey: string
+  title: string
+  lastAssistantMessage: string
+  updatedAt: number
+  /** Number of live running subagents, background commands, or orchestrated child workers under this session. */
+  activeChildCount?: number
+  /** True when this session is a dispatched subordinate worker whose coordinator session is still live. */
+  hasLiveParent?: boolean
+  /** True ONLY when this session is an actual Bot Home chat (wt.botHome || wt.repo === 'Bots'). */
+  isBotChat?: boolean
+  /** True when this Bot Home chat is the Bot's authoritative Home Chat. */
+  isHomeChat?: boolean
+  /** Bot name when `isBotChat === true` (never set on non-BotHome child worktrees). */
+  botName?: string
+  /** Owning Bot name for a non-BotHome child worktree created/managed by a Bot. */
+  ownerBotName?: string
+  /** Activity/tab title reported by Orca worktree ps (real topic title on multi-chat Bots). */
+  activityTitle?: string
+  /** Latest prompt text that triggered this session's current/last turn (from worktree ps). */
+  prompt?: string
+  /** Epoch ms when the current rawState began (from worktree ps `stateStartedAt`). */
+  stateStartedAt?: number
+  /** Parsed Orca inter-agent mail type when `prompt` starts with `──── From: ... (<type>) ────`. */
+  promptMailType?: string
+  /** Sender session id parsed from inter-agent mail envelope, if any. */
+  promptMailFromSessionId?: string
+  /** Supervising Run id parsed from `From: RUN:RUN_... (run:run_...)` mail envelope (only sent to workers). */
+  promptMailFromRunId?: string
+  /** True when `prompt` starts with Orca's official supervised worker preamble (`Your task ID is: task_...`). */
+  isDispatchedWorkerPrompt?: boolean
+  /** True when this session is registered as a supervised worker in `orca orchestration worker-list`. */
+  isSupervisedWorker?: boolean
+  /** True when this session's current turn prompt contains an explicit agent-delegated launch callback/handoff directive. */
+  isAgentLaunchedDelegation?: boolean
+  /** Target reviewer session id resolved from an agent-launched delegation prompt, if any. */
+  delegatedLaunchTargetSessionId?: string
+  /** Latest epoch ms when this session sent status/worker_done/answer/merge_ready to another live session or Bot. */
+  lastOutgoingAgentReplyAt?: number
+  /** True when the latest outgoing agent reply was addressed to a Bot session. */
+  lastOutgoingAgentReplyToIsBot?: boolean
+  /** Latest epoch ms when another live session or Bot sent question/handoff/directive/dispatch to this session. */
+  lastIncomingDelegationAt?: number
+  /** Display name of the live Bot or upstream coordinator reviewing this session's delegated turn. */
+  delegatedReviewerName?: string
+  /** Resolved live upstream coordinator / parent session id, if this session is a child or delegated worker. */
+  parentSessionId?: string
+  /** Human-readable label of the upstream coordinator / parent session. */
+  parentSessionTitle?: string
+  /** Live active child / delegated subordinate session ids (newest first). */
+  activeChildSessionIds?: string[]
+}
+
+export interface ReviewCard {
+  id: string
+  kind: 'chat' | 'terminal' | 'item'
+  agent: string
+  rawState: RawAgentState
+  bucket: ReviewBucket
+  needsDecision: boolean
+  activeChildCount: number
+  waitingForChildren: boolean
+  delegatedReviewerName?: string
+  parentSessionId?: string
+  parentSessionTitle?: string
+  childSessionIds?: string[]
+  worktreeId: string
+  workspace: string
+  repo: string
+  paneKey: string
+  isBotChat?: boolean
+  isHomeChat?: boolean
+  botName?: string
+  title: string
+  replyPreview: string
+  promptPreview?: string
+  replyHash?: string
+  /** Populated when `kind === 'item'` (Orca Bot `Needs you` decision item). */
+  itemNumber?: number
+  itemUid?: string
+  itemChatId?: string
+  itemChatTitle?: string
+  itemContext?: string
+  itemQuestions?: NeedsYouQuestion[]
+  itemVersion?: number
+  updatedAt: number
+  /** Stable timestamp locked when entering `working` so concurrent running cards never reorder on `updatedAt` ticks. */
+  workingSinceAt?: number | null
+  reviewSinceAt: number | null
+  completedAt: number | null
+  snooze?: SnoozeInfo | null
+}
+
+export interface WorkspaceOption {
+  name: string
+  repo: string
+  reviewCount: number
+  workingCount: number
+  snoozedCount: number
+}
+
+export interface BoardSettingsView {
+  workspaceScope: WorkspaceScopeSetting
+  defaultDensity: DensityMode
+  defaultSnoozeMode: SnoozeModeSetting
+  showLastReply: boolean
+  notifyOnReviewReady: boolean
+  hiddenWorkspaces: string[]
+}
+
+export interface RecentArrivalsView {
+  reviewIds: string[]
+  workingIds: string[]
+  reviewDelta: number
+  workingDelta: number
+  expiresAt: number
+}
+
+export interface BoardSnapshot {
+  cards: ReviewCard[]
+  workspaces: WorkspaceOption[]
+  focusedWorkspace: string | null
+  focusedWorkspaceId?: string | null
+  focusedSessionId?: string | null
+  recentArrivals?: RecentArrivalsView | null
+  settings: BoardSettingsView
+  counts: {
+    review: number
+    needsDecision: number
+    working: number
+    snoozed: number
+    done: number
+  }
+  revision: number
+  refreshedAt: number
+  error: string | null
+}
+
+export interface ActionResult {
+  ok: boolean
+  message?: string
+  snapshot?: BoardSnapshot
+}
+
+export interface ClearNonBlockingResult extends ActionResult {
+  batchId?: string
+  clearedCount?: number
+  skippedDecisionCount?: number
+  expiresAt?: number
+}
+
+export interface ReplyDetailResult {
+  ok: boolean
+  text: string
+  cached?: boolean
+  error?: string
+}
+
+declare module 'orca' {
+  interface PluginRequests {
+    'board.get': {
+      input: { refresh?: boolean; track?: 'fast' | 'slow' }
+      output: BoardSnapshot
+    }
+    'panel.visibility': {
+      input: { visible: boolean }
+      output: { ok: boolean }
+    }
+    'card.complete': {
+      input: { id: string }
+      output: ActionResult
+    }
+    'card.reopen': {
+      input: { id: string }
+      output: ActionResult
+    }
+    'card.snooze': {
+      input: { id: string; mode?: SnoozeModeSetting }
+      output: ActionResult
+    }
+    'card.unsnooze': {
+      input: { id: string }
+      output: ActionResult
+    }
+    'card.open': {
+      input: { id: string }
+      output: ActionResult
+    }
+    'card.reply': {
+      input: { id: string; text: string }
+      output: ActionResult
+    }
+    'item.answer': {
+      input: { id: string; answer: string }
+      output: ActionResult
+    }
+    'card.detail': {
+      input: { id: string }
+      output: ReplyDetailResult
+    }
+    'board.clearNonBlocking': {
+      input: { sessionIds: string[] }
+      output: ClearNonBlockingResult
+    }
+    'board.undoClear': {
+      input: { batchId: string }
+      output: ActionResult
+    }
+  }
+  interface PluginPanelEvents {
+    'board.changed': BoardSnapshot
+  }
+}

@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Triage Inbox — Stacked Tray Small-Size Tab Icon</title>
+  <!-- Small-size optical cut (16-24px sidebar/tab): slightly bolder strokes, wider channel, high contrast monochrome + warm amber card -->
+  <path fill="#E6E9F0" d="
+    M 28 142
+    H 70
+    A 12 12 0 0 1 82 154
+    V 164
+    A 18 18 0 0 0 100 182
+    H 156
+    A 18 18 0 0 0 174 164
+    V 154
+    A 12 12 0 0 1 186 142
+    H 228
+    A 12 12 0 0 1 240 154
+    V 192
+    A 40 40 0 0 1 200 232
+    H 56
+    A 40 40 0 0 1 16 192
+    V 154
+    A 12 12 0 0 1 28 142
+    Z
+  "/>
+  <path fill="#F5B942" fill-rule="evenodd" d="
+    M 68 24
+    H 188
+    A 24 24 0 0 1 212 48
+    V 102
+    A 24 24 0 0 1 188 126
+    H 68
+    A 24 24 0 0 1 44 102
+    V 48
+    A 24 24 0 0 1 68 24
+    Z
+
+    M 96 66
+    L 116 86
+    L 158 44
+    L 174 60
+    L 116 118
+    L 80 82
+    Z
+  "/>
+</svg>

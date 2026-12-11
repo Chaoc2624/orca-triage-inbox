@@ -1,0 +1,164 @@
+{
+  "manifestVersion": 2,
+  "id": "triage-inbox",
+  "name": "审查看板 (Triage Inbox)",
+  "version": "0.4.0",
+  "icon": "assets/icon.png",
+  "description": "面向多工作区与多对话 Bot 的 Orca Triage Inbox 审查看板：统一融合全站 Needs you 拍板事项与原地交互、防回弹持久化游标、四栏分流与首屏零等待缓存。",
+  "license": "MIT",
+  "repository": "https://github.com/Chaoc2624/orca-triage-inbox",
+  "engines": {
+    "orca": ">=1.4.274"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "triage-inbox",
+        "title": "审查看板",
+        "icon": {
+          "path": "M 28 142 H 70 A 12 12 0 0 1 82 154 V 164 A 18 18 0 0 0 100 182 H 156 A 18 18 0 0 0 174 164 V 154 A 12 12 0 0 1 186 142 H 228 A 12 12 0 0 1 240 154 V 192 A 40 40 0 0 1 200 232 H 56 A 40 40 0 0 1 16 192 V 154 A 12 12 0 0 1 28 142 Z M 68 24 H 188 A 24 24 0 0 1 212 48 V 102 A 24 24 0 0 1 188 126 H 68 A 24 24 0 0 1 44 102 V 48 A 24 24 0 0 1 68 24 Z M 96 66 L 116 86 L 158 44 L 174 60 L 116 118 L 80 82 Z",
+          "viewBox": "0 0 256 256",
+          "mode": "fill"
+        },
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "commands": [
+      {
+        "id": "toggle-sidebar",
+        "title": "审查看板 (Triage Inbox)：打开或收起右侧栏",
+        "action": "sidebar.right.toggle"
+      },
+      {
+        "id": "refresh",
+        "title": "审查看板 (Triage Inbox)：立即刷新"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "toggle-sidebar",
+        "key": "Mod+Alt+R"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "review-badge",
+        "text": "审查看板",
+        "icon": "layers",
+        "tone": "neutral",
+        "tooltip": "点击打开或收起审查看板 (Triage Inbox)",
+        "command": "toggle-sidebar"
+      }
+    ],
+    "settings": [
+      {
+        "key": "workspaceScope",
+        "title": "默认工作区范围",
+        "description": "看板打开时默认查看全部工作区，还是只跟随当前所在的工作区。",
+        "type": "string",
+        "default": "all",
+        "enum": [
+          "all",
+          "focused"
+        ],
+        "enumLabels": [
+          "全部工作区",
+          "仅当前工作区"
+        ]
+      },
+      {
+        "key": "defaultDensity",
+        "title": "默认卡片密度",
+        "description": "紧凑态一屏可扫 7–8 条待审项；标准态默认展开更多回复摘要与上下文。",
+        "type": "string",
+        "default": "compact",
+        "enum": [
+          "compact",
+          "standard"
+        ],
+        "enumLabels": [
+          "紧凑态（默认）",
+          "标准态"
+        ]
+      },
+      {
+        "key": "defaultSnoozeMode",
+        "title": "默认暂缓时长",
+        "description": "点击卡片「暂缓」时的默认唤醒策略，移出待审红点直到满足条件自动唤醒。",
+        "type": "string",
+        "default": "until_new_reply",
+        "enum": [
+          "until_new_reply",
+          "2h",
+          "tomorrow_9am"
+        ],
+        "enumLabels": [
+          "直到有新回复（默认）",
+          "2 小时后提醒",
+          "明天 9:00 提醒"
+        ]
+      },
+      {
+        "key": "showLastReply",
+        "title": "显示助手最后回复摘要",
+        "description": "在「待审」卡片中直接预览助手最后一条回复要点，方便快速审查。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notifyOnReviewReady",
+        "title": "进入待审时桌面提醒",
+        "description": "当有对话回复完毕或需拍板并自动进入「待审」时，弹出系统桌面通知。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "seedExistingDoneOnFirstRun",
+        "title": "首次启用时将历史静默对话归为已完成",
+        "description": "避免首次打开看板时被大量历史旧对话刷屏；之后只要这些对话有新回复，仍会自动进入「待审」。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "hiddenWorkspaces",
+        "title": "忽略的工作区名称",
+        "description": "不想在审查看板里跟踪的工作区名称，多个名称用英文逗号或中文逗号隔开（例如：归档项目, 临时草稿）。",
+        "type": "string",
+        "default": "",
+        "placeholder": "例如：归档项目, 临时草稿"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}

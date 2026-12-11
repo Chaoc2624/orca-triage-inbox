@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Triage Inbox — Stacked Tray App Icon</title>
+  <!-- Dark obsidian rounded squircle backdrop tailored for Orca plugin list -->
+  <path fill="#171A21" d="M 60 12 H 196 A 48 48 0 0 1 244 60 V 196 A 48 48 0 0 1 196 244 H 60 A 48 48 0 0 1 12 196 V 60 A 48 48 0 0 1 60 12 Z"/>
+  <!-- Subtle crisp inner rim (pure geometry, no filters) -->
+  <path fill="#2C3240" fill-rule="evenodd" d="M 60 12 H 196 A 48 48 0 0 1 244 60 V 196 A 48 48 0 0 1 196 244 H 60 A 48 48 0 0 1 12 196 V 60 A 48 48 0 0 1 60 12 Z M 60 20 A 40 40 0 0 0 20 60 V 196 A 40 40 0 0 0 60 236 H 196 A 40 40 0 0 0 236 196 V 60 A 40 40 0 0 0 196 20 Z"/>
+  <!-- Lower architectural open tray in crisp off-white -->
+  <path fill="#F1F3F7" d="
+    M 54 140
+    H 86
+    A 10 10 0 0 1 96 150
+    V 158
+    A 14 14 0 0 0 110 172
+    H 146
+    A 14 14 0 0 0 160 158
+    V 150
+    A 10 10 0 0 1 170 140
+    H 202
+    A 10 10 0 0 1 212 150
+    V 178
+    A 32 32 0 0 1 180 210
+    H 76
+    A 32 32 0 0 1 44 178
+    V 150
+    A 10 10 0 0 1 54 140
+    Z
+  "/>
+  <!-- Elevated focal review card in warm triage amber with precision checkmark cutout -->
+  <path fill="#F5B942" fill-rule="evenodd" d="
+    M 84 46
+    H 172
+    A 20 20 0 0 1 192 66
+    V 108
+    A 20 20 0 0 1 172 128
+    H 84
+    A 20 20 0 0 1 64 108
+    V 66
+    A 20 20 0 0 1 84 46
+    Z
+
+    M 106 80
+    L 121 95
+    L 152 64
+    L 164 76
+    L 121 119
+    L 94 92
+    Z
+  "/>
+</svg>
