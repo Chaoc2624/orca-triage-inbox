@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "triage-inbox",
   "name": "Orca Board Pro",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "icon": "assets/icon.png",
   "description": "Orca Board Pro — 面向多工作区与多对话 Bot 的审查看板：统一融合全站 Needs you 拍板事项与原地交互、防回弹持久化游标、父子拓扑稳定排序与首屏零等待缓存。",
   "license": "MIT",
@@ -81,16 +81,16 @@
       {
         "key": "defaultDensity",
         "title": "默认卡片密度",
-        "description": "紧凑态一屏可扫 7–8 条待审项；标准态默认展开更多回复摘要与上下文。",
+        "description": "标准态默认展示完整回复摘要与上下文；紧凑态一屏可扫更多待审项。",
         "type": "string",
-        "default": "compact",
+        "default": "standard",
         "enum": [
-          "compact",
-          "standard"
+          "standard",
+          "compact"
         ],
         "enumLabels": [
-          "紧凑态（默认）",
-          "标准态"
+          "标准态（默认）",
+          "紧凑态"
         ]
       },
       {

@@ -89,7 +89,7 @@ const persistedBoard = atom<BoardSnapshot | null>('board-view-cache-v1', null, {
 const liveBoard = atom<BoardSnapshot | null>(null)
 const loading = atom<boolean>(false)
 const activeTab = atom<ReviewBucket>('activeTab', 'review', { persist: 'plugin' })
-const densityMode = atom<DensityMode>('densityMode', 'compact', { persist: 'plugin' })
+const densityMode = atom<DensityMode>('densityMode', 'standard', { persist: 'plugin' })
 const lastSettingsDensity = atom<DensityMode | null>('lastSettingsDensity', null, { persist: 'plugin' })
 const workspaceFilter = atom<string>('workspaceFilter', ALL_WORKSPACES, { persist: 'plugin' })
 const lastSettingsScope = atom<WorkspaceScopeSetting | null>('lastSettingsScope', null, { persist: 'plugin' })
@@ -557,7 +557,7 @@ function syncSettingsDefaults(snap: BoardSnapshot): void {
       set(workspaceFilter, nextScope === 'focused' ? FOCUSED_WORKSPACE : ALL_WORKSPACES)
     }
   }
-  const nextDensity: DensityMode = snap.settings?.defaultDensity === 'standard' ? 'standard' : 'compact'
+  const nextDensity: DensityMode = snap.settings?.defaultDensity === 'compact' ? 'compact' : 'standard'
   const prevDensity = read(lastSettingsDensity)
   if (prevDensity !== nextDensity) {
     set(lastSettingsDensity, nextDensity)
@@ -1787,7 +1787,7 @@ export default function Panel() {
     recentArrivals: null,
     settings: {
       workspaceScope: 'all',
-      defaultDensity: 'compact',
+      defaultDensity: 'standard',
       defaultSnoozeMode: 'until_new_reply',
       showLastReply: true,
       notifyOnReviewReady: false,

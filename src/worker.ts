@@ -226,7 +226,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     try {
       const all = await orca.settings.get()
       const scope: WorkspaceScopeSetting = all.workspaceScope === 'focused' ? 'focused' : 'all'
-      const defaultDensity: DensityMode = all.defaultDensity === 'standard' ? 'standard' : 'compact'
+      const defaultDensity: DensityMode = all.defaultDensity === 'compact' ? 'compact' : 'standard'
       const defaultSnoozeMode: SnoozeModeSetting =
         all.defaultSnoozeMode === '2h' || all.defaultSnoozeMode === 'tomorrow_9am'
           ? all.defaultSnoozeMode
@@ -243,7 +243,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     } catch {
       return {
         workspaceScope: 'all',
-        defaultDensity: 'compact',
+        defaultDensity: 'standard',
         defaultSnoozeMode: 'until_new_reply',
         showLastReply: true,
         notifyOnReviewReady: false,

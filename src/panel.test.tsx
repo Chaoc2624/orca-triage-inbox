@@ -133,7 +133,7 @@ function sampleSnapshot(): BoardSnapshot {
     recentArrivals: null,
     settings: {
       workspaceScope: 'all',
-      defaultDensity: 'compact',
+      defaultDensity: 'standard',
       defaultSnoozeMode: 'until_new_reply',
       showLastReply: true,
       notifyOnReviewReady: false,
@@ -158,7 +158,7 @@ test('hydrates instantly from storage view cache, switches 4 native Tabs, and to
 
   panel = await mount(panelModule, { host })
 
-  // Default tab is 待审 (review) in compact density: omits redundant "审查看板" heading, shows compact status strip + single-row filter/search + review cards.
+  // Default tab is 待审 (review) in standard density: omits redundant heading, shows promptPreview context, asymmetric single-row actions, and current badge.
   assert.equal(panel.find({ text: '审查看板' }), null)
   assert.ok(panel.find({ text: /导航方案二选一确认/ }))
   assert.ok(panel.find({ text: /请拍板选择方案 A 还是方案 B/ }))
@@ -176,12 +176,12 @@ test('hydrates instantly from storage view cache, switches 4 native Tabs, and to
   assert.deepEqual(buttonOrder.slice(completeIndex, completeIndex + 3), ['完成', '查看', '回复'])
   assert.equal(panel.find({ role: 'button', text: '展开全文' }), null)
   assert.equal(panel.find({ text: /自动化部署流水线重构/ }), null)
-  assert.equal(panel.find({ text: /对比两版导航信息密度/ }), null)
-
-  // Switch density from 紧凑 -> 标准 reveals promptPreview context.
-  await panel.press({ role: 'button', text: '紧凑' })
-  assert.ok(panel.find({ role: 'button', text: '标准' }))
   assert.ok(panel.find({ text: /对比两版导航信息密度/ }))
+
+  // Switch density from 标准 -> 紧凑 hides promptPreview context.
+  await panel.press({ role: 'button', text: '标准' })
+  assert.ok(panel.find({ role: 'button', text: '紧凑' }))
+  assert.equal(panel.find({ text: /对比两版导航信息密度/ }), null)
 
   // Switch across native Tabs: 进行中 -> 暂缓 -> 已完成.
   await panel.select({ label: '审查分栏' }, 'working')
@@ -306,12 +306,12 @@ test('long messages prewarm cache, retain summary during loading without height 
   const snap = sampleSnapshot()
   const longReviewCard = {
     ...snap.cards.find((card) => card.id === 'c-review')!,
-    replyPreview: '这是一段很长的回复摘要内容，用于在加载全文时原位保持高度不塌陷。'.repeat(3),
+    replyPreview: '这是一段很长的回复摘要内容，用于在加载全文时原位保持高度不塌陷。'.repeat(5),
     replyHash: 'long-hash-1'
   }
   const longSnoozedCard = {
     ...snap.cards.find((card) => card.id === 'c-snoozed')!,
-    replyPreview: '暂缓卡长摘要在加载期间必须原位保留不塌陷。'.repeat(4),
+    replyPreview: '暂缓卡长摘要在加载期间必须原位保留不塌陷。'.repeat(6),
     replyHash: 'snoozed-hash-1'
   }
   const customSnap: BoardSnapshot = {
@@ -589,7 +589,7 @@ test('renders pinned Needs you decision card with preset options, recommended ma
     itemUid: 'uid-145',
     itemChatId: 'chat-bot-1',
     itemChatTitle: '1211｜优化｜继续',
-    itemContext: '已完成全部图标资产质检与全站 Needs you 拍板卡片开发，单测全绿，等待最终拍板。'.repeat(3),
+    itemContext: '已完成全部图标资产质检与全站 Needs you 拍板卡片开发，单测全绿，等待最终拍板。'.repeat(5),
     itemQuestions: [
       {
         prompt: '是否现在合入 main 并重装 0.4.0？',
