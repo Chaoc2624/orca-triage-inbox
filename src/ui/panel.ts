@@ -95,7 +95,6 @@ let todos: TodoSnapshot | null = null
 let worklogRange: WorklogRange = 'today'
 let busyIds = new Set<string>()
 let resumingIds = new Set<string>()
-let retitlingIds = new Set<string>()
 let seenReviewIds = new Set<string>()
 let expandedDetailIds = new Set<string>()
 let taskStepsOpenOverride = new Map<string, boolean>()
@@ -618,23 +617,21 @@ function renderTaskStepsBlock(card: ReviewCard): string {
     </div>`
 }
 
+function isCardRetitling(cardId: string): boolean {
+  const ids = board?.titlingSessionIds
+  return Boolean(ids && ids.length > 0 && ids.includes(cardId))
+}
+
 function renderCardTitleEl(
   card: ReviewCard,
   timestampMs: number,
   opts?: { skipTime?: boolean }
 ): string {
-  if (retitlingIds.has(card.id)) {
+  if (isCardRetitling(card.id)) {
     return `<div class="card-title is-retitling" aria-label="正在提炼标题">${renderRetitlingTitleHtml(card.title, timestampMs, opts)}</div>`
   }
   const fullTitle = stripLegacyTitlePrefix(card.title) || card.title || '未命名对话'
   return `<div class="card-title" data-full-title="${esc(fullTitle)}" aria-label="${esc(fullTitle)}">${renderSmartTitleHtml(card.title, timestampMs, opts)}</div>`
-}
-
-function renderRetitleBtn(card: ReviewCard, busy: boolean): string {
-  if (card.kind === 'item' || card.isHomeChat || /^(?:主聊天|Home)$/i.test(card.title || '')) return ''
-  const isRetitling = retitlingIds.has(card.id)
-  const label = isRetitling ? '正在提炼标题…' : '用 AI 重新生成标题'
-  return `<button class="icon-btn${isRetitling ? ' is-retitling' : ''}" style="width:20px;height:20px;" type="button" data-action="retitle" data-id="${esc(card.id)}" title="${esc(label)}" aria-label="${esc(label)}" ${busy || isRetitling ? 'disabled' : ''}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 9.1 5.6 12.5 6.7 9.1 7.8 8 11.2 6.9 7.8 3.5 6.7 6.9 5.6Z" /><path d="M12.5 10.5l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5Z" /></svg></button>`
 }
 
 function renderPendingQuestionsBlock(card: ReviewCard, compact: boolean, isCurrent: boolean): string {
@@ -782,7 +779,6 @@ function renderReviewCard(card: ReviewCard, currentId: string | null): string {
           ${card.needsDecision ? `<span class="badge badge-danger"><i class="dot"></i>待你拍板</span>` : renderInterruptionBadge(card)}
           ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>当前</span>` : ''}
           ${isNew ? `<span class="badge badge-warning">新</span>` : ''}
-          ${renderRetitleBtn(card, busy)}
         </div>
       </div>
       <div class="card-meta">
@@ -889,7 +885,6 @@ function renderWorkingCard(
         <div class="card-tags">
           ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>当前</span>` : ''}
           ${statusTag}
-          ${!isSubtask ? renderRetitleBtn(card, busy) : ''}
         </div>
       </div>
       <div class="card-meta">
@@ -927,7 +922,6 @@ function renderSnoozedCard(card: ReviewCard, currentId: string | null): string {
           ${renderInterruptionBadge(card)}
           ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>当前</span>` : ''}
           <span class="badge badge-neutral">暂缓</span>
-          ${renderRetitleBtn(card, busy)}
         </div>
       </div>
       <div class="card-meta">
@@ -963,7 +957,6 @@ function renderDoneCard(card: ReviewCard, currentId: string | null): string {
         <div class="card-tags">
           ${renderInterruptionBadge(card)}
           ${isCurrent ? `<span class="badge badge-success"><i class="dot"></i>当前</span>` : ''}
-          ${renderRetitleBtn(card, busy)}
         </div>
       </div>
       <div class="card-meta">
@@ -1538,32 +1531,6 @@ async function handleResumeCard(cardId: string): Promise<void> {
   }
 }
 
-async function handleRetitleCard(cardId: string): Promise<void> {
-  if (retitlingIds.has(cardId)) return
-  retitlingIds.add(cardId)
-  renderReviewView()
-  try {
-    const res = await orca.plugin.request('title.retitle', { sessionId: cardId, force: true })
-    if (res.snapshot) {
-      board = res.snapshot
-    } else if (res.ok && res.title && board) {
-      board = {
-        ...board,
-        cards: board.cards.map((c) => (c.id === cardId ? { ...c, title: res.title! } : c)),
-        archivedCards: board.archivedCards?.map((c) => (c.id === cardId ? { ...c, title: res.title! } : c))
-      }
-    }
-    if (!res.ok) {
-      pushToast(res.message || '提炼标题失败', { tone: 'danger' })
-    }
-  } catch (err) {
-    pushToast((err as Error).message || '提炼标题请求异常', { tone: 'danger' })
-  } finally {
-    retitlingIds.delete(cardId)
-    renderReviewView()
-  }
-}
-
 async function handleArchiveCard(cardId: string): Promise<void> {
   if (busyIds.has(cardId)) return
   busyIds.add(cardId)
@@ -1897,10 +1864,6 @@ reviewListEl.addEventListener('click', (ev) => {
     return
   }
 
-  if ((ev.target as HTMLElement).closest('.is-retitling')) {
-    return
-  }
-
   const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('[data-action]')
   if (!btn) {
     if ((ev.target as HTMLElement).closest('.task-steps-box')) {
@@ -1965,8 +1928,6 @@ reviewListEl.addEventListener('click', (ev) => {
     void handleArchiveCard(id)
   } else if (action === 'unarchive') {
     void runCardAction(id, () => orca.plugin.request('card.unarchive', { id }), '已还原至已完成')
-  } else if (action === 'retitle') {
-    void handleRetitleCard(id)
   } else if (action === 'open') {
     if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || isCurrentCardOpenBlocked(id, board, localFocusedCardId)) {
       return

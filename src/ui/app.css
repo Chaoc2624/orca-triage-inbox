@@ -250,12 +250,6 @@ button:disabled {
   transition: background 120ms, color 120ms;
 }
 .icon-btn:hover { background: var(--hover); color: var(--text); }
-.icon-btn.is-retitling,
-.icon-btn.is-retitling:disabled {
-  cursor: wait;
-  opacity: 0.52;
-  color: var(--accent);
-}
 .icon-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 
 .ghost-btn {

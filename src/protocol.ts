@@ -215,6 +215,8 @@ export interface BoardSnapshot {
   focusedWorkspaceId?: string | null
   focusedSessionId?: string | null
   recentArrivals?: RecentArrivalsView | null
+  /** Live session IDs currently generating semantic AI titles in the background (shows title skeleton). */
+  titlingSessionIds?: string[]
   settings: BoardSettingsView
   counts: {
     review: number

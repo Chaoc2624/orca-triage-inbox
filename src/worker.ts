@@ -229,6 +229,7 @@ function snapshotSemanticDigest(snap: BoardSnapshot): string {
     focusedWorkspaceId: snap.focusedWorkspaceId ?? null,
     focusedSessionId: snap.focusedSessionId ?? null,
     recentArrivals: snap.recentArrivals ?? null,
+    titlingSessionIds: snap.titlingSessionIds ?? [],
     settings: snap.settings,
     counts: snap.counts,
     error: snap.error
@@ -279,6 +280,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let titleLedgerLoaded = false
   let cachedTitleLedger: PersistedTitleLedger = emptyTitleLedger()
   const titleQueue: string[] = []
+  const activeTitlingSessionIds = new Set<string>()
   let titleWorkerRunning = false
   const titleAttemptedAt = new Map<string, number>()
   let liveSessions: LiveSession[] = []
@@ -602,52 +604,61 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     const cfg = await readTitleConfig()
-    const nextTitle = injectedTitleGenerator
-      ? await injectedTitleGenerator(ctx, cfg)
-      : await generateSemanticTitle(ctx, cfg)
-    if (!nextTitle) {
-      return { ok: false, message: 'AI 未能生成有效标题，请检查模型通道配置' }
-    }
+    activeTitlingSessionIds.add(session.id)
+    await pushTransientSnapshot()
+    try {
+      const nextTitle = injectedTitleGenerator
+        ? await injectedTitleGenerator(ctx, cfg)
+        : await generateSemanticTitle(ctx, cfg)
+      if (!nextTitle) {
+        return { ok: false, message: 'AI 未能生成有效标题，请检查模型通道配置' }
+      }
 
-    const renamed = await cli.renameSessionTitle(session, nextTitle)
-    if (!renamed) {
-      return { ok: false, message: '写入 Orca 标题失败' }
-    }
+      const renamed = await cli.renameSessionTitle(session, nextTitle)
+      if (!renamed) {
+        return { ok: false, message: '写入 Orca 标题失败' }
+      }
 
-    const now = Date.now()
-    const nextLedger = rememberTitle(cachedTitleLedger, bare, {
-      title: nextTitle,
-      turnCount: ctx.turnCount,
-      updatedAt: now,
-      settled: ctx.richEnough || force
-    })
-    await persistTitleLedger(nextLedger)
+      const now = Date.now()
+      const nextLedger = rememberTitle(cachedTitleLedger, bare, {
+        title: nextTitle,
+        turnCount: ctx.turnCount,
+        updatedAt: now,
+        settled: ctx.richEnough || force
+      })
+      await persistTitleLedger(nextLedger)
 
-    // Synchronize in-memory live session, persisted store record title (without altering bucket/cursor), and board snapshot immediately.
-    liveSessions = liveSessions.map((s) =>
-      bareSessionId(s.id) === bare
+      // Synchronize in-memory live session, persisted store record title (without altering bucket/cursor), and board snapshot immediately.
+      liveSessions = liveSessions.map((s) =>
+        bareSessionId(s.id) === bare
+          ? {
+              ...s,
+              title: nextTitle,
+              ...(s.activityTitle !== undefined || s.isBotChat ? { activityTitle: nextTitle } : {})
+            }
+          : s
+      )
+      const existingRec = cachedStore.records[session.id]
+      const nextStore: PersistedReviewStore = existingRec
         ? {
-            ...s,
-            title: nextTitle,
-            ...(s.activityTitle !== undefined || s.isBotChat ? { activityTitle: nextTitle } : {})
-          }
-        : s
-    )
-    const existingRec = cachedStore.records[session.id]
-    const nextStore: PersistedReviewStore = existingRec
-      ? {
-          ...cachedStore,
-          records: {
-            ...cachedStore.records,
-            [session.id]: {
-              ...existingRec,
-              title: nextTitle
+            ...cachedStore,
+            records: {
+              ...cachedStore.records,
+              [session.id]: {
+                ...existingRec,
+                title: nextTitle
+              }
             }
           }
-        }
-      : cachedStore
-    const snapshot = await commitUserMutation(nextStore)
-    return { ok: true, title: nextTitle, message: `已更新标题：${nextTitle}`, snapshot }
+        : cachedStore
+      activeTitlingSessionIds.delete(session.id)
+      const snapshot = await commitUserMutation(nextStore)
+      return { ok: true, title: nextTitle, message: `已更新标题：${nextTitle}`, snapshot }
+    } finally {
+      if (activeTitlingSessionIds.delete(session.id)) {
+        await pushTransientSnapshot()
+      }
+    }
   }
 
   function enqueueAutoTitle(session: LiveSession): void {
@@ -979,6 +990,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       focusedWorkspaceId,
       focusedSessionId,
       recentArrivals: getActiveArrivalsView(),
+      ...(activeTitlingSessionIds.size > 0 ? { titlingSessionIds: [...activeTitlingSessionIds].sort() } : {}),
       settings: {
         workspaceScope: fullSettings.workspaceScope,
         defaultDensity: fullSettings.defaultDensity,
@@ -1006,6 +1018,16 @@ export default function activate(orca: OrcaWorkerApi): void {
         await orca.storage.set(VIEW_CACHE_KEY, snapshotToCache as unknown as Record<string, never>)
       }
     })
+  }
+
+  async function pushTransientSnapshot(): Promise<void> {
+    if (disposed) return
+    const snapshot = await buildSnapshot(cachedStore)
+    latestSnapshot = snapshot
+    const digest = snapshotSemanticDigest(snapshot)
+    if (digest === lastPublishedDigest) return
+    lastPublishedDigest = digest
+    orca.panels.post('board.changed', snapshot)
   }
 
   async function commitUserMutation(nextStore: PersistedReviewStore): Promise<BoardSnapshot> {
@@ -1279,12 +1301,27 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    if (reconciled.newlyInReview.length > 0 && !isTestAdapter) {
-      if (fullSettings.autoTitleEnabled !== false) {
-        for (const s of reconciled.newlyInReview) {
-          enqueueAutoTitle(s)
+    if (!isTestAdapter && fullSettings.autoTitleEnabled !== false) {
+      await ensureTitleLedgerLoaded()
+      const autoTitleCandidates = new Map<string, LiveSession>()
+      for (const s of reconciled.newlyInReview) {
+        autoTitleCandidates.set(s.id, s)
+      }
+      for (const s of liveSessions) {
+        const rec = cachedStore.records[s.id]
+        if (s.rawState === 'working' || rec?.bucket === 'working' || rec?.bucket === 'review') {
+          const bare = bareSessionId(s.id)
+          if (bare && titleNeedsAiUpgrade(s.title, cachedTitleLedger.records[bare])) {
+            autoTitleCandidates.set(s.id, s)
+          }
         }
       }
+      for (const s of autoTitleCandidates.values()) {
+        enqueueAutoTitle(s)
+      }
+    }
+
+    if (reconciled.newlyInReview.length > 0 && !isTestAdapter) {
       void ensureWorklogLoaded().then(async () => {
         let wl = cachedWorklog
         let wlChanged = false

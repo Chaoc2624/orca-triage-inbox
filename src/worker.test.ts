@@ -1291,3 +1291,82 @@ test('card.resume resumes normal interrupted sessions via sendReply and wakes op
   await worker.deactivate()
   await worker2.deactivate()
 })
+
+test('automatic AI titling publishes titlingSessionIds during generation and clears it on success or failure', async () => {
+  const now = Date.now()
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'auto-title-1',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'working',
+        worktreeId: 'wt-auto',
+        workspace: 'orca-triage-inbox',
+        repo: 'orca-triage-inbox',
+        paneKey: 'p-auto',
+        title: '1211 | 探索 | 帮我看看这个页面为什么打不开',
+        lastAssistantMessage: '',
+        updatedAt: now
+      }
+    ]
+  }
+  const baseCli = makeMockCli(sessionsRef)
+  let renamedTo = ''
+  workerModule.__setCliAdapterForTests({
+    ...baseCli,
+    async readSessionTranscript() {
+      return [
+        { role: 'user', text: '排查商品详情页在 Safari 下首屏白屏并修复路由预加载问题' },
+        { role: 'assistant', text: '已定位到路由预加载脚本在 Safari 下触发了未捕获异常，准备修复。' }
+      ]
+    },
+    async renameSessionTitle(_s, nextTitle) {
+      renamedTo = nextTitle
+      sessionsRef.list = sessionsRef.list.map((s) => (s.id === _s.id ? { ...s, title: nextTitle } : s))
+      return true
+    }
+  })
+
+  let resolveTitle: ((v: string | null) => void) | null = null
+  let generatorStarted!: () => void
+  const startedPromise = new Promise<void>((resolve) => {
+    generatorStarted = resolve
+  })
+  workerModule.__setTitleGeneratorForTests(
+    () =>
+      new Promise<string | null>((resolve) => {
+        resolveTitle = resolve
+        generatorStarted()
+      })
+  )
+
+  const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false, autoTitleEnabled: true } })
+  const worker = await mountWorker(workerModule, { host })
+  await worker.request('board.get', { refresh: true })
+
+  // Start retitling and wait until generator is invoked -> snapshot must include titlingSessionIds
+  const pendingReq = worker.request('title.retitle', { sessionId: 'auto-title-1', force: false })
+  await startedPromise
+  const midSnap = await worker.request('board.get', { refresh: false })
+  assert.deepEqual(midSnap.titlingSessionIds, ['auto-title-1'])
+
+  // Complete generation -> titlingSessionIds disappears and new title is published
+  resolveTitle!('修复 Safari 详情页白屏与预加载异常')
+  const doneRes = await pendingReq
+  assert.equal(doneRes.ok, true)
+  assert.equal(renamedTo, '修复 Safari 详情页白屏与预加载异常')
+  assert.equal(doneRes.snapshot?.titlingSessionIds, undefined)
+  assert.equal(doneRes.snapshot?.cards.find((c) => c.id === 'auto-title-1')?.title, '修复 Safari 详情页白屏与预加载异常')
+
+  // Failure path must also clean up titlingSessionIds (never stuck in skeleton state)
+  workerModule.__setTitleGeneratorForTests(async () => null)
+  const failRes = await worker.request('title.retitle', { sessionId: 'auto-title-1', force: true })
+  assert.equal(failRes.ok, false)
+  const afterFail = await worker.request('board.get', { refresh: false })
+  assert.equal(afterFail.titlingSessionIds, undefined)
+
+  workerModule.__setTitleGeneratorForTests(null)
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})

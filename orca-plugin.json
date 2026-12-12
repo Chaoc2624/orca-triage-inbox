@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "triage-inbox",
   "name": "Orca Board Pro",
-  "version": "0.6.10",
+  "version": "0.6.11",
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/store/cover.png",
