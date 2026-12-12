@@ -1,9 +1,26 @@
 // Panel <-> Worker typed RPC and push-event contract for local.triage-inbox.
 export type RawAgentState = 'working' | 'blocked' | 'waiting' | 'done'
+export type WorkingPhase = 'thinking' | 'executing' | 'waiting_children'
 export type ReviewBucket = 'review' | 'working' | 'snoozed' | 'done'
 export type WorkspaceScopeSetting = 'all' | 'focused'
 export type DensityMode = 'compact' | 'standard'
 export type SnoozeModeSetting = 'until_new_reply' | '2h' | 'tomorrow_9am'
+export type TitleProviderSetting = 'auto' | 'claude' | 'codex' | 'openai-compatible'
+
+export type TaskStepStatus = 'done' | 'in_progress' | 'pending' | 'skipped' | 'failed'
+
+export interface TaskStepItem {
+  title: string
+  status: TaskStepStatus
+}
+
+export type InterruptionKind = 'quota' | 'network' | 'cancelled' | 'failed' | 'stalled'
+
+export interface SessionInterruption {
+  kind: InterruptionKind
+  label: string
+  detail?: string
+}
 
 export interface SnoozeInfo {
   mode: 'until_new_reply' | 'until_time'
@@ -72,6 +89,12 @@ export interface LiveSession {
   prompt?: string
   /** Epoch ms when the current rawState began (from worktree ps `stateStartedAt`). */
   stateStartedAt?: number
+  /** Active tool currently being executed when rawState === 'working' (from worktree ps `toolName`). */
+  activeToolName?: string
+  /** Structured pending interactive `ask_question` prompts when rawState is `waiting`/`blocked`. */
+  pendingQuestions?: NeedsYouQuestion[]
+  /** Latest real-time task checklist steps (from update_steps / TodoWrite / update_plan), omitted when empty. */
+  taskSteps?: TaskStepItem[]
   /** Parsed Orca inter-agent mail type when `prompt` starts with `──── From: ... (<type>) ────`. */
   promptMailType?: string
   /** Sender session id parsed from inter-agent mail envelope, if any. */
@@ -100,6 +123,10 @@ export interface LiveSession {
   parentSessionTitle?: string
   /** Live active child / delegated subordinate session ids (newest first). */
   activeChildSessionIds?: string[]
+  /** Detected abnormal interruption (quota/network/cancelled/failed/stalled) when non-working. */
+  interruption?: SessionInterruption
+  /** Active open orchestration dispatch id for waking interrupted supervised workers. */
+  openDispatchId?: string
 }
 
 export interface ReviewCard {
@@ -111,6 +138,9 @@ export interface ReviewCard {
   needsDecision: boolean
   activeChildCount: number
   waitingForChildren: boolean
+  /** Fine-grained live activity phase for `working` cards: thinking vs tool executing vs waiting on child workers. */
+  workingPhase?: WorkingPhase
+  activeToolName?: string
   delegatedReviewerName?: string
   parentSessionId?: string
   parentSessionTitle?: string
@@ -126,6 +156,12 @@ export interface ReviewCard {
   replyPreview: string
   promptPreview?: string
   replyHash?: string
+  /** Populated when a chat session is blocked on an interactive `ask_question` tool prompt. */
+  pendingQuestions?: NeedsYouQuestion[]
+  /** Real-time task checklist steps (update_steps / TodoWrite / update_plan), omitted when empty. */
+  taskSteps?: TaskStepItem[]
+  /** Detected abnormal interruption when the card is stopped in a non-working state. */
+  interruption?: SessionInterruption
   /** Populated when `kind === 'item'` (Orca Bot `Needs you` decision item). */
   itemNumber?: number
   itemUid?: string
@@ -139,6 +175,7 @@ export interface ReviewCard {
   workingSinceAt?: number | null
   reviewSinceAt: number | null
   completedAt: number | null
+  archivedAt?: number | null
   snooze?: SnoozeInfo | null
 }
 
@@ -157,6 +194,9 @@ export interface BoardSettingsView {
   showLastReply: boolean
   notifyOnReviewReady: boolean
   hiddenWorkspaces: string[]
+  autoTitleEnabled?: boolean
+  titleProvider?: TitleProviderSetting
+  titleModel?: string
 }
 
 export interface RecentArrivalsView {
@@ -169,6 +209,7 @@ export interface RecentArrivalsView {
 
 export interface BoardSnapshot {
   cards: ReviewCard[]
+  archivedCards?: ReviewCard[]
   workspaces: WorkspaceOption[]
   focusedWorkspace: string | null
   focusedWorkspaceId?: string | null
@@ -231,6 +272,10 @@ export interface WorklogEntry {
   summary: string
   kind: WorklogKind
   source: WorklogSource
+  parentSessionId?: string
+  ownerBotName?: string
+  isSubtask?: boolean
+  children?: WorklogEntry[]
   commits?: WorklogCommit[]
   messageCount?: number
   totalTokens?: number
@@ -248,6 +293,67 @@ export interface WorklogSnapshot {
   projects: string[]
   agents: string[]
   refreshedAt: number
+}
+
+export type WorklogSummaryRange = 'today' | '24h' | 'yesterday' | '3d' | '7d' | 'date'
+
+export interface WorklogSummaryStateNode {
+  id: 'intake' | 'active' | 'decision' | 'done'
+  label: string
+  count: number
+  subLabel: string
+  tone: 'neutral' | 'accent' | 'danger' | 'success'
+}
+
+export interface WorklogSummaryRow {
+  entryId: string
+  project: string
+  workspace: string
+  title: string
+  summary: string
+  status: 'done' | 'active' | 'decision' | 'todo'
+  statusLabel: string
+  agent: string
+  subtaskCount: number
+  commitCount: number
+  messageCount: number
+  totalTokens: number
+  at: number
+}
+
+export interface WorklogSummaryProjectStat {
+  project: string
+  total: number
+  done: number
+  active: number
+  decision: number
+  subtasks: number
+  commits: number
+  highlights: string[]
+}
+
+export interface WorklogSummaryReport {
+  range: WorklogSummaryRange
+  rangeLabel: string
+  date?: string
+  generatedAt: number
+  totals: {
+    entries: number
+    subtasks: number
+    projects: number
+    commits: number
+    decisions: number
+    todosDone: number
+    totalTokens: number
+  }
+  statechart: {
+    nodes: WorklogSummaryStateNode[]
+    transitions: Array<{ from: WorklogSummaryStateNode['id']; to: WorklogSummaryStateNode['id']; count: number; label: string }>
+    mermaid: string
+  }
+  byProject: WorklogSummaryProjectStat[]
+  rows: WorklogSummaryRow[]
+  markdown: string
 }
 
 export type TodoStatus = 'backlog' | 'todo' | 'doing' | 'done'
@@ -295,6 +401,83 @@ export interface TodoDispatchResult extends TodoMutationResult {
   terminalId?: string
 }
 
+export type CommandAgentStatus = 'waiting' | 'working' | 'idle' | 'done' | 'paused'
+
+export interface CommandRoomWorkerNode {
+  id: string
+  sessionId: string
+  title: string
+  agent: string
+  status: CommandAgentStatus
+  workspace: string
+  project: string
+  worktreeId: string
+  ownerBotName?: string
+  waitingReason?: string
+  sinceAt?: number
+  updatedAt: number
+}
+
+export interface CommandRoomBotNode {
+  id: string
+  name: string
+  displayName: string
+  emoji?: string
+  agent: string
+  status: CommandAgentStatus
+  paused: boolean
+  waitingCount: number
+  workingCount: number
+  chatCount: number
+  homeSessionId?: string
+  latestActivityAt: number
+  latestSummary?: string
+  workers: CommandRoomWorkerNode[]
+}
+
+export interface CommandRoomDesk {
+  id: string
+  name: string
+  role: 'bot' | 'worker' | 'session'
+  emoji?: string
+  agent: string
+  status: CommandAgentStatus
+  title: string
+  subtitle?: string
+  waitingCount: number
+  sinceAt?: number
+  updatedAt: number
+  sessionId?: string
+  botName?: string
+  workspaceId?: string
+}
+
+export interface CommandRoomRoom {
+  id: string
+  indexLabel: string
+  name: string
+  kind: 'bots' | 'project'
+  totalCount: number
+  workingCount: number
+  waitingCount: number
+  atDesk: CommandRoomDesk[]
+  inLounge: CommandRoomDesk[]
+}
+
+export interface CommandRoomSnapshot {
+  generatedAt: number
+  totals: {
+    bots: number
+    agents: number
+    working: number
+    waiting: number
+    idle: number
+  }
+  bots: CommandRoomBotNode[]
+  standaloneWorkers: CommandRoomWorkerNode[]
+  rooms: CommandRoomRoom[]
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'board.get': {
@@ -302,7 +485,7 @@ declare module 'orca' {
       output: BoardSnapshot
     }
     'panel.visibility': {
-      input: { visible: boolean }
+      input: { visible: boolean; forceRefresh?: boolean }
       output: { ok: boolean }
     }
     'card.complete': {
@@ -310,6 +493,14 @@ declare module 'orca' {
       output: ActionResult
     }
     'card.reopen': {
+      input: { id: string }
+      output: ActionResult
+    }
+    'card.archive': {
+      input: { id: string }
+      output: ActionResult
+    }
+    'card.unarchive': {
       input: { id: string }
       output: ActionResult
     }
@@ -327,6 +518,10 @@ declare module 'orca' {
     }
     'card.reply': {
       input: { id: string; text: string }
+      output: ActionResult
+    }
+    'card.resume': {
+      input: { id: string }
       output: ActionResult
     }
     'item.answer': {
@@ -356,6 +551,14 @@ declare module 'orca' {
     'worklog.exportMarkdown': {
       input: { date?: string; spanDays?: number; project?: string }
       output: { ok: boolean; markdown: string }
+    }
+    'worklog.summarize': {
+      input: { range: WorklogSummaryRange; date?: string; project?: string }
+      output: WorklogSummaryReport
+    }
+    'worklog.aiSummarizeWithAgent': {
+      input: { range: WorklogSummaryRange; date?: string; project?: string; agent?: string }
+      output: { ok: boolean; message?: string; terminalId?: string }
     }
     'todo.get': {
       input: { refresh?: boolean }
@@ -397,13 +600,26 @@ declare module 'orca' {
       output: TodoDispatchResult
     }
     'hub.open': {
-      input: { view?: 'worklog' | 'todos' | 'board' }
+      input: { view?: 'room' | 'worklog' | 'summary' | 'todos' | 'board' }
       output: { ok: boolean; message?: string }
+    }
+    'room.get': {
+      input: { refresh?: boolean }
+      output: CommandRoomSnapshot
+    }
+    'room.openTarget': {
+      input: { sessionId?: string; botName?: string; workspaceId?: string }
+      output: ActionResult
+    }
+    'title.retitle': {
+      input: { sessionId: string; force?: boolean }
+      output: { ok: boolean; title?: string; message?: string; snapshot?: BoardSnapshot }
     }
   }
   interface PluginPanelEvents {
     'board.changed': BoardSnapshot
     'worklog.changed': WorklogSnapshot
     'todo.changed': TodoSnapshot
+    'room.changed': CommandRoomSnapshot
   }
 }

@@ -61,13 +61,13 @@
             <span>进行中</span>
             <span id="odo-working" class="tab-count"></span>
           </button>
-          <button class="tab-btn" type="button" data-tab="snoozed" role="tab" aria-selected="false">
-            <span>暂缓</span>
-            <span id="odo-snoozed" class="tab-count"></span>
-          </button>
           <button class="tab-btn" type="button" data-tab="done" role="tab" aria-selected="false">
             <span>已完成</span>
             <span id="odo-done" class="tab-count"></span>
+          </button>
+          <button class="tab-btn" type="button" data-tab="snoozed" role="tab" aria-selected="false">
+            <span>暂缓</span>
+            <span id="odo-snoozed" class="tab-count"></span>
           </button>
         </nav>
 
@@ -80,7 +80,7 @@
           <button class="day-pill active" type="button" data-wl-range="today">今天</button>
           <button class="day-pill" type="button" data-wl-range="yesterday">昨天</button>
           <button class="day-pill" type="button" data-wl-range="week">近 7 天</button>
-          <button class="day-pill" type="button" id="wl-copy-btn" style="margin-left: auto;">复制日报</button>
+          <button class="day-pill" type="button" id="wl-summary-btn" style="margin-left: auto; border-color: var(--accent); color: var(--accent);">AI 总结</button>
         </div>
         <div id="worklog-list" class="scroll-pane"></div>
       </section>

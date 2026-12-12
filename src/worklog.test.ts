@@ -2,6 +2,7 @@ import { assert, describe, test } from 'orca/testing'
 import type { LiveSession, NeedsYouItem } from './protocol'
 import {
   buildWorklogSnapshot,
+  buildWorklogSummary,
   emptyWorklogStore,
   formatLocalDate,
   mergeHistorySessions,
@@ -137,5 +138,165 @@ describe('daily worklog engine', () => {
     assert.ok(md.includes('确认 v0.5.0 发布策略'))
     assert.ok(md.includes('已回复：立即发布'))
     assert.ok(md.includes('补齐 60fps 数字滚轮动效'))
+  })
+
+  test('filters system noise and nests ephemeral subtask/worker entries under their parent card', () => {
+    const now = new Date(2026, 11, 11, 22, 0, 0).getTime()
+    const botParent: LiveSession = {
+      id: 'chat-bot-main',
+      kind: 'chat',
+      agent: 'antigravity',
+      rawState: 'done',
+      worktreeId: 'wt-bot',
+      workspace: '工程助手',
+      repo: 'Bots',
+      paneKey: 'p-bot',
+      isBotChat: true,
+      botName: '工程助手',
+      title: '1211｜优化｜local.triage-inbox 审查看板升级',
+      lastAssistantMessage: '已完成 v0.2.3 单排按钮优化并重装。',
+      updatedAt: now
+    }
+
+    const r1 = recordSessionToWorklog(emptyWorklogStore(), botParent, 'live', now)
+    const r2 = mergeHistorySessions(
+      r1.store,
+      [
+        {
+          sessionId: 'sub-codex-1',
+          agent: 'codex',
+          title: '任务：local.triage-inbox v0.2.3 卡片按钮回归清爽单排',
+          workspaceId: null,
+          branch: 'Sinn/triage-single-row',
+          createdAt: now - 30 * 60_000,
+          updatedAt: now - 15 * 60_000,
+          messageCount: 6,
+          totalTokens: 18000,
+          running: false
+        },
+        {
+          sessionId: 'sub-preamble-2',
+          agent: 'antigravity',
+          title: 'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.',
+          workspaceId: null,
+          branch: null,
+          createdAt: now - 40 * 60_000,
+          updatedAt: now - 25 * 60_000,
+          messageCount: 4,
+          totalTokens: 9000,
+          running: false
+        },
+        {
+          sessionId: 'noise-tidy',
+          agent: 'omp',
+          title: 'Tidy-up',
+          workspaceId: null,
+          branch: null,
+          createdAt: now - 50 * 60_000,
+          updatedAt: now - 50 * 60_000,
+          messageCount: 1,
+          totalTokens: 300,
+          running: false
+        },
+        {
+          sessionId: 'noise-claude',
+          agent: 'claude',
+          title: 'Claude ea760181',
+          workspaceId: null,
+          branch: 'HEAD',
+          createdAt: now - 55 * 60_000,
+          updatedAt: now - 55 * 60_000,
+          messageCount: 1,
+          totalTokens: 1000,
+          running: false
+        }
+      ],
+      new Map(),
+      now,
+      7
+    )
+
+    const snap = buildWorklogSnapshot(r2.store, now, 7)
+    // Only the top-level Bot card remains on the main timeline; noise is filtered and both subtasks nest under it.
+    assert.equal(snap.entries.length, 1)
+    assert.equal(snap.entries[0].sessionId, 'chat-bot-main')
+    assert.equal(snap.entries[0].children?.length, 2)
+    assert.ok(snap.entries[0].children!.some((c) => c.sessionId === 'sub-codex-1'))
+    assert.ok(snap.entries[0].children!.some((c) => c.title.startsWith('派发子任务')))
+    assert.ok(!snap.projects.includes('未分组项目'))
+
+    // Strict JSON compatibility: no explicit `undefined` values anywhere in snapshot.
+    const assertNoUndefined = (val: unknown): void => {
+      assert.notEqual(val, undefined)
+      if (Array.isArray(val)) val.forEach(assertNoUndefined)
+      else if (val && typeof val === 'object') Object.values(val).forEach(assertNoUndefined)
+    }
+    assertNoUndefined(snap)
+
+    const md = renderWorklogMarkdown(Object.values(r2.store.entries), { date: formatLocalDate(now), now })
+    assert.ok(md.includes('子任务：任务：local.triage-inbox v0.2.3'))
+  })
+
+  test('buildWorklogSummary generates multi-range statechart, project table, and strict JSON output', () => {
+    const now = new Date(2026, 11, 11, 23, 0, 0).getTime()
+    const within24h = now - 6 * 3_600_000
+    const threeDaysAgo = now - 3 * 24 * 3_600_000
+
+    const sToday: LiveSession = {
+      id: 'sess-today',
+      kind: 'chat',
+      agent: 'antigravity',
+      rawState: 'done',
+      worktreeId: 'wt-1',
+      workspace: 'orca-board',
+      repo: 'orca-triage-inbox',
+      paneKey: 'p1',
+      title: '完成日志 AI 总结与 Statechart',
+      lastAssistantMessage: '已完成多维度总结表格和状态流转图。',
+      updatedAt: within24h
+    }
+    const sOld: LiveSession = {
+      id: 'sess-3d',
+      kind: 'chat',
+      agent: 'codex',
+      rawState: 'done',
+      worktreeId: 'wt-2',
+      workspace: 'web',
+      repo: 'web-app',
+      paneKey: 'p2',
+      title: '三天前性能优化',
+      lastAssistantMessage: '首屏耗时降低 40%。',
+      updatedAt: threeDaysAgo
+    }
+
+    let store = recordSessionToWorklog(emptyWorklogStore(), sToday, 'completed', now, [
+      { sha: 'abc1234', subject: 'feat: statechart summary', at: within24h }
+    ]).store
+    store = recordSessionToWorklog(store, sOld, 'completed', now).store
+
+    const entries = Object.values(store.entries)
+    const rep24h = buildWorklogSummary(entries, { range: '24h', now })
+    assert.equal(rep24h.totals.entries, 1)
+    assert.equal(rep24h.totals.commits, 1)
+    assert.equal(rep24h.statechart.nodes.length, 4)
+    assert.ok(rep24h.statechart.mermaid.includes('stateDiagram-v2'))
+    assert.ok(rep24h.markdown.includes('| 项目 | 状态 | 核心事项 |'))
+
+    const rep7d = buildWorklogSummary(entries, { range: '7d', now })
+    assert.equal(rep7d.totals.entries, 2)
+    assert.equal(rep7d.byProject.length, 2)
+
+    const repDate = buildWorklogSummary(entries, { range: 'date', date: formatLocalDate(threeDaysAgo), now })
+    assert.equal(repDate.totals.entries, 1)
+    assert.equal(repDate.rows[0].project, 'web-app')
+
+    const assertNoUndefined = (val: unknown): void => {
+      assert.notEqual(val, undefined)
+      if (Array.isArray(val)) val.forEach(assertNoUndefined)
+      else if (val && typeof val === 'object') Object.values(val).forEach(assertNoUndefined)
+    }
+    assertNoUndefined(rep24h)
+    assertNoUndefined(rep7d)
+    assertNoUndefined(repDate)
   })
 })

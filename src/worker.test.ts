@@ -10,6 +10,7 @@ import * as workerModule from './worker'
 afterEach(() => {
   workerModule.__setCliAdapterForTests(null)
   workerModule.__setLegacyDataDirForTests(undefined)
+  workerModule.__setTitleGeneratorForTests(null)
 })
 
 function makeMockCli(
@@ -509,7 +510,7 @@ test('one-time read-only migration from legacy storage.json preserves source fil
           agent: 'antigravity',
           rawState: 'done',
           worktreeId: 'wt-1',
-          workspace: '增长助手',
+          workspace: 'Growth Bot',
           repo: 'Bots',
           paneKey: 'p1',
           title: '旧误复活卡',
@@ -522,7 +523,7 @@ test('one-time read-only migration from legacy storage.json preserves source fil
           agent: 'antigravity',
           rawState: 'done',
           worktreeId: 'wt-1',
-          workspace: '增长助手',
+          workspace: 'Growth Bot',
           repo: 'Bots',
           paneKey: 'p2',
           title: '主聊天',
@@ -652,11 +653,11 @@ test('merges cross-Bot Needs you items, protects them from clearNonBlocking, hig
         agent: 'antigravity',
         rawState: 'done',
         worktreeId: 'folder:bot-eng',
-        workspace: '工程助手',
+        workspace: 'Release Bot',
         repo: 'Bots',
         paneKey: 'p-bot-1',
         isBotChat: true,
-        botName: '工程助手',
+        botName: 'Release Bot',
         title: '1211｜优化｜继续',
         lastAssistantMessage: '等待你拍板。',
         updatedAt: now - 5000
@@ -696,7 +697,7 @@ test('merges cross-Bot Needs you items, protects them from clearNonBlocking, hig
       number: 145,
       uid: 'uid-145',
       title: '审查看板 v0.4.0 发布拍板',
-      botName: '工程助手',
+      botName: 'Release Bot',
       chatId: 'chat-bot-1',
       chatTitle: '1211｜优化｜继续',
       context: '图标与拍板卡片均已就绪。',
@@ -734,13 +735,13 @@ test('merges cross-Bot Needs you items, protects them from clearNonBlocking, hig
   // 4. card.open on item:145 focuses the owning Bot chat.
   const openRes = await worker.request('card.open', { id: 'item:145' })
   assert.equal(openRes.ok, true)
-  assert.deepEqual(cli.focusedBots, [{ botName: '工程助手', sessionId: 'chat-bot-1' }])
+  assert.deepEqual(cli.focusedBots, [{ botName: 'Release Bot', sessionId: 'chat-bot-1' }])
 
   // 5. item.answer routes decision to Bot, optimistically removes item:145 from review, and moves linked chat to working!
   const answerRes = await worker.request('item.answer', { id: 'item:145', answer: '立即发布' })
   assert.equal(answerRes.ok, true)
   assert.deepEqual(cli.answeredItems, [
-    { id: 'item:145', number: 145, botName: '工程助手', answer: '立即发布' }
+    { id: 'item:145', number: 145, botName: 'Release Bot', answer: '立即发布' }
   ])
   assert.equal(answerRes.snapshot?.counts.review, 0)
   assert.equal(answerRes.snapshot?.counts.working, 1)
@@ -863,4 +864,430 @@ test('worklog auto-captures completions, backfills history, exports markdown, an
   } finally {
     rmSync(tmpWs, { recursive: true, force: true })
   }
+})
+
+test('Needs you item leaving needs-you (e.g. answered in chat -> in_progress) immediately leaves review on focus refresh and moves chat to working', async () => {
+  const now = Date.now()
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'chat-145',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: 'folder:bot-eng',
+        workspace: 'Release Bot',
+        repo: 'Bots',
+        paneKey: 'p-145',
+        isBotChat: true,
+        botName: 'Release Bot',
+        title: '1211｜探索｜/poteto-mode你看这个',
+        lastAssistantMessage: '待你确认以下 3 项产品偏好。',
+        updatedAt: now - 5000
+      }
+    ]
+  }
+  const needsYouRef: { list: NeedsYouItem[] } = {
+    list: [
+      {
+        id: 'item:145',
+        number: 145,
+        uid: 'uid-145',
+        title: 'acme-board 集成爆款选题工作台',
+        botName: 'Release Bot',
+        chatId: 'chat-145',
+        chatTitle: '1211｜探索｜/poteto-mode你看这个',
+        context: '调研完成',
+        questions: [
+          { prompt: 'Q1?', options: [{ label: 'A' }, { label: 'B' }], recommended: 0 }
+        ],
+        questionSummary: 'Q1?',
+        updatedAt: now - 4000,
+        version: 6
+      }
+    ]
+  }
+
+  const cli = makeMockCli(sessionsRef, needsYouRef)
+  workerModule.__setCliAdapterForTests(cli)
+
+  const host = mockHost({ settings: { seedExistingDoneOnFirstRun: true } })
+  const worker = await mountWorker(workerModule, { host })
+
+  // 1. Initial load: Item #145 is in review as needsDecision.
+  const snap1 = await worker.request('board.get', { refresh: true })
+  assert.equal(snap1.counts.review, 1)
+  assert.equal(snap1.counts.needsDecision, 1)
+  assert.equal(snap1.counts.working, 0)
+  assert.equal(snap1.cards[0].id, 'item:145')
+
+  // 2. User answers in native chat directly: Orca transitions item #145 -> in_progress (no longer in needs-you list)
+  //    and Bot session transitions -> working.
+  needsYouRef.list = []
+  sessionsRef.list = [
+    {
+      ...sessionsRef.list[0],
+      rawState: 'working',
+      updatedAt: now,
+      stateStartedAt: now
+    }
+  ]
+
+  // 3. Panel regains focus -> `panel.visibility({ visible: true, forceRefresh: true })` triggers immediate sync & push!
+  const postsBeforeFocus = worker.posts.length
+  await worker.request('panel.visibility', { visible: true, forceRefresh: true })
+
+  const boardPosts = worker.posts
+    .slice(postsBeforeFocus)
+    .filter((p) => p.event === 'board.changed')
+  assert.ok(boardPosts.length >= 1, 'focus refresh must push updated board.changed snapshot')
+  const latest = boardPosts[boardPosts.length - 1].payload as {
+    counts: { review: number; needsDecision: number; working: number }
+    cards: Array<{ id: string; bucket: string }>
+  }
+  assert.equal(latest.counts.review, 0)
+  assert.equal(latest.counts.needsDecision, 0)
+  assert.equal(latest.counts.working, 1)
+  assert.equal(latest.cards.find((c) => c.id === 'item:145'), undefined)
+  assert.equal(latest.cards.find((c) => c.id === 'chat-145')?.bucket, 'working')
+
+  // 4. Subsequent memory/cache read also reflects the cleared review state with zero stale item #145.
+  const snapAfter = await worker.request('board.get', {})
+  assert.equal(snapAfter.counts.review, 0)
+  assert.equal(snapAfter.counts.working, 1)
+  assert.equal(snapAfter.cards.find((c) => c.id === 'item:145'), undefined)
+
+  // 5. Polling cadence helper never backs off to 60s while any active Needs you item exists.
+  assert.equal(
+    workerModule.computePollIntervalMs({ panelVisible: true, consecutiveIdlePolls: 10, hasActiveNeedsYou: true }),
+    4_000
+  )
+  assert.equal(
+    workerModule.computePollIntervalMs({ panelVisible: false, consecutiveIdlePolls: 10, hasActiveNeedsYou: true }),
+    10_000
+  )
+  assert.equal(
+    workerModule.computePollIntervalMs({ panelVisible: true, consecutiveIdlePolls: 5, hasActiveNeedsYou: false }),
+    60_000
+  )
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('card.archive / card.unarchive update counts & archivedCards cleanly with zero idle disk writes', async () => {
+  const now = Date.now()
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'done-a',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: 'wt-1',
+        workspace: 'ws-alpha',
+        repo: 'alpha',
+        paneKey: 'p-1',
+        title: '历史任务 A',
+        lastAssistantMessage: '任务 A 已完成',
+        updatedAt: now - 20 * 60_000
+      },
+      {
+        id: 'done-b',
+        kind: 'chat',
+        agent: 'codex',
+        rawState: 'done',
+        worktreeId: 'wt-1',
+        workspace: 'ws-alpha',
+        repo: 'alpha',
+        paneKey: 'p-2',
+        title: '历史任务 B',
+        lastAssistantMessage: '任务 B 已完成',
+        updatedAt: now - 15 * 60_000
+      }
+    ]
+  }
+
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+
+  const host = mockHost({ settings: { seedExistingDoneOnFirstRun: true } })
+  const worker = await mountWorker(workerModule, { host })
+
+  const snap0 = await worker.request('board.get', { refresh: true })
+  assert.equal(snap0.counts.done, 2)
+  assert.equal(snap0.archivedCards?.length ?? 0, 0)
+
+  // Archive done-a -> moves from done to archivedCards.
+  const archRes = await worker.request('card.archive', { id: 'done-a' })
+  assert.equal(archRes.ok, true)
+  assert.equal(archRes.snapshot?.counts.done, 1)
+  assert.deepEqual(archRes.snapshot?.cards.map((c) => c.id), ['done-b'])
+  assert.deepEqual(archRes.snapshot?.archivedCards?.map((c) => c.id), ['done-a'])
+
+  // Subsequent unchanged poll writes 0 times to storage (zero idle disk writes) and keeps done-a archived.
+  const writesBeforeIdle = host.callsOf('storage.set').length
+  const idleSnap = await worker.request('board.get', { refresh: true })
+  assert.equal(idleSnap.counts.done, 1)
+  assert.deepEqual(idleSnap.archivedCards?.map((c) => c.id), ['done-a'])
+  assert.equal(host.callsOf('storage.set').length, writesBeforeIdle)
+
+  // Unarchive restores done-a back to done.
+  const unarchRes = await worker.request('card.unarchive', { id: 'done-a' })
+  assert.equal(unarchRes.ok, true)
+  assert.equal(unarchRes.snapshot?.counts.done, 2)
+  assert.equal(unarchRes.snapshot?.archivedCards?.length ?? 0, 0)
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('title.retitle allows force-retitling human-taken-over worker, updates snapshot immediately, and never drops card from done', async () => {
+  const now = Date.now()
+  const sid = 'd9da38f1-65dd-4aee-8519-98f4e7fd9ca0'
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: sid,
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: 'wt-bot',
+        workspace: 'Release Bot',
+        repo: 'Bots',
+        paneKey: `structured-agent-session-${sid}:pane`,
+        isBotChat: true,
+        botName: 'Release Bot',
+        activityTitle: '1211｜探索｜旧标题',
+        title: '1211｜探索｜旧标题',
+        lastAssistantMessage: '已完成迁移改动并升级 SDK v0.1.10。',
+        updatedAt: now - 30 * 60_000
+      },
+      {
+        id: 'human-worker-1',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'working',
+        worktreeId: 'wt-child',
+        workspace: 'triage-v040-needs-you-icon',
+        repo: 'orca-triage-inbox',
+        paneKey: 'p-hw-1',
+        title: '1211｜修复｜应该都变成一个在这个插件窗口底部',
+        prompt: '帮我把按钮统一放到窗口底部',
+        isSupervisedWorker: true,
+        hasLiveParent: true,
+        stateStartedAt: now - 10_000,
+        lastAssistantMessage: '旧进度',
+        updatedAt: now - 10_000
+      }
+    ]
+  }
+
+  const renamedCalls: Array<{ id: string; title: string }> = []
+  const cli: OrcaCliAdapter = {
+    ...makeMockCli(sessionsRef),
+    async readSessionTranscript(targetId) {
+      return [
+        { role: 'user', text: `请帮我处理会话 ${targetId} 的迁移改动并升级 Shiponce SDK v0.1.10` },
+        { role: 'assistant', text: '已完成迁移改动与版本升级。' }
+      ]
+    },
+    async renameSessionTitle(session, nextTitle) {
+      renamedCalls.push({ id: session.id, title: nextTitle })
+      sessionsRef.list = sessionsRef.list.map((s) =>
+        s.id === session.id ? { ...s, title: nextTitle, activityTitle: nextTitle } : s
+      )
+      return true
+    }
+  }
+  workerModule.__setCliAdapterForTests(cli)
+  workerModule.__setTitleGeneratorForTests(async () => '收口迁移改动并升级 Shiponce SDK')
+
+  const host = mockHost({ settings: { seedExistingDoneOnFirstRun: true } })
+  const worker = await mountWorker(workerModule, { host })
+
+  const snap0 = await worker.request('board.get', { refresh: true })
+  assert.equal(snap0.counts.done, 1)
+  assert.equal(snap0.counts.working, 1)
+
+  // Retitle done Bot topic chat -> snapshot immediately shows new title & stays in done (count unchanged).
+  const retRes = await worker.request('title.retitle', { sessionId: sid, force: true })
+  assert.equal(retRes.ok, true)
+  assert.equal(retRes.title, '收口迁移改动并升级 Shiponce SDK')
+  assert.equal(retRes.snapshot?.counts.done, 1)
+  assert.equal(retRes.snapshot?.counts.review, 0)
+  assert.equal(retRes.snapshot?.cards.find((c) => c.id === sid)?.title, '收口迁移改动并升级 Shiponce SDK')
+  assert.equal(renamedCalls[0]?.id, sid)
+
+  // Subsequent poll with timestamp jitter must keep the new title and NEVER bounce done -> review.
+  sessionsRef.list = sessionsRef.list.map((s) => (s.id === sid ? { ...s, updatedAt: now } : s))
+  const snapAfterPoll = await worker.request('board.get', { refresh: true, track: 'fast' })
+  assert.equal(snapAfterPoll.counts.done, 1)
+  assert.equal(snapAfterPoll.counts.review, 0)
+  assert.equal(snapAfterPoll.cards.find((c) => c.id === sid)?.title, '收口迁移改动并升级 Shiponce SDK')
+
+  // Manual force retitle on a human-taken-over supervised worker is allowed.
+  workerModule.__setTitleGeneratorForTests(async () => '统一底部按钮布局')
+  const hwRetRes = await worker.request('title.retitle', { sessionId: 'human-worker-1', force: true })
+  assert.equal(hwRetRes.ok, true)
+  assert.equal(hwRetRes.title, '统一底部按钮布局')
+  assert.equal(hwRetRes.snapshot?.cards.find((c) => c.id === 'human-worker-1')?.title, '统一底部按钮布局')
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('working card taskSteps progress updates stay zero-disk-write while updating snapshot cleanly', async () => {
+  const now = Date.now()
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'w-live-steps',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'working',
+        worktreeId: 'wt-steps',
+        workspace: 'feat-card-task-steps',
+        repo: 'orca-triage-inbox',
+        paneKey: 'p-steps',
+        title: '卡片步骤清单实现',
+        lastAssistantMessage: '正在执行步骤 1',
+        updatedAt: now - 5_000,
+        stateStartedAt: now - 5_000,
+        taskSteps: [
+          { title: '调研代码', status: 'in_progress' },
+          { title: '实现 UI', status: 'pending' },
+          { title: '真机验收', status: 'pending' }
+        ]
+      }
+    ]
+  }
+  workerModule.__setCliAdapterForTests(makeMockCli(sessionsRef))
+  const host = mockHost({ settings: { seedExistingDoneOnFirstRun: true } })
+  const worker = await mountWorker(workerModule, { host })
+
+  const snap1 = await worker.request('board.get', { refresh: true })
+  assert.equal(snap1.cards[0]?.taskSteps?.length, 3)
+  assert.equal(snap1.cards[0]?.taskSteps?.[0]?.status, 'in_progress')
+
+  const writesBefore = host.calls.filter((c) => c.method === 'storage.set' || c.method === 'storage.setMany').length
+
+  // Step 1 finishes, Step 2 starts while card stays `working`.
+  sessionsRef.list = [
+    {
+      ...sessionsRef.list[0],
+      updatedAt: now,
+      taskSteps: [
+        { title: '调研代码', status: 'done' },
+        { title: '实现 UI', status: 'in_progress' },
+        { title: '真机验收', status: 'pending' }
+      ]
+    }
+  ]
+
+  const snap2 = await worker.request('board.get', { refresh: true, track: 'fast' })
+  assert.equal(snap2.cards[0]?.taskSteps?.[0]?.status, 'done')
+  assert.equal(snap2.cards[0]?.taskSteps?.[1]?.status, 'in_progress')
+
+  // Zero-idle-write invariant: working step churn MUST NOT trigger disk storage writes!
+  const writesAfter = host.calls.filter((c) => c.method === 'storage.set' || c.method === 'storage.setMany').length
+  assert.equal(writesAfter, writesBefore)
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('card.resume resumes normal interrupted sessions via sendReply and wakes open-dispatch workers via resumeSession', async () => {
+  const now = Date.now()
+  const resumedViaDispatch: { id: string; openDispatchId?: string }[] = []
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'normal-int-1',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: 'wt-main',
+        workspace: 'feat-resume',
+        repo: 'orca-triage-inbox',
+        paneKey: 'p-normal',
+        title: '配额中断对话',
+        lastAssistantMessage: 'Individual quota reached. Please try again later.',
+        updatedAt: now - 2_000,
+        interruption: { kind: 'quota', label: '配额不足', detail: 'Individual quota reached. Please try again later.' }
+      },
+      {
+        id: 'worker-int-2',
+        kind: 'chat',
+        agent: 'antigravity',
+        rawState: 'done',
+        worktreeId: 'wt-worker',
+        workspace: 'worker-branch',
+        repo: 'orca-triage-inbox',
+        paneKey: 'p-worker',
+        title: '中断子 Worker',
+        lastAssistantMessage: 'There was a network issue.',
+        updatedAt: now - 1_000,
+        isSupervisedWorker: true,
+        isDispatchedWorkerPrompt: true,
+        openDispatchId: 'ctx_worker_999',
+        interruption: { kind: 'network', label: '网络中断', detail: 'There was a network issue.' }
+      }
+    ]
+  }
+  const baseCli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests({
+    ...baseCli,
+    async resumeSession(s) {
+      if (s.openDispatchId) {
+        resumedViaDispatch.push({ id: s.id, openDispatchId: s.openDispatchId })
+        return { ok: true, via: 'dispatch', message: '已发送继续指令' }
+      }
+      const sent = await baseCli.sendReply(s, '继续')
+      return { ok: sent.ok, via: 'agent_send', message: '已发送继续指令' }
+    }
+  })
+
+  const host = mockHost({ settings: { seedExistingDoneOnFirstRun: false } })
+  const worker = await mountWorker(workerModule, { host })
+
+  const snap1 = await worker.request('board.get', { refresh: true })
+  assert.equal(snap1.counts.review, 2)
+  const normalCard = snap1.cards.find((c) => c.id === 'normal-int-1')
+  const workerCard = snap1.cards.find((c) => c.id === 'worker-int-2')
+  assert.equal(normalCard?.interruption?.kind, 'quota')
+  assert.equal(workerCard?.interruption?.kind, 'network')
+
+  // 1. Resume normal interrupted session -> falls back to sendReply('继续') and optimistically enters working without interruption.
+  const resNormal = await worker.request('card.resume', { id: 'normal-int-1' })
+  assert.equal(resNormal.ok, true)
+  assert.equal(resNormal.message, '已发送继续指令')
+  assert.deepEqual(baseCli.sentReplies, [{ id: 'normal-int-1', text: '继续' }])
+  const normalWorking = resNormal.snapshot?.cards.find((c) => c.id === 'normal-int-1')
+  assert.equal(normalWorking?.bucket, 'working')
+  assert.equal(normalWorking?.interruption, undefined)
+
+  // 2. Resume open-dispatch worker -> prefers dispatch handoff and optimistically enters working without interruption.
+  const resWorker = await worker.request('card.resume', { id: 'worker-int-2' })
+  assert.equal(resWorker.ok, true)
+  assert.equal(resWorker.message, '已发送继续指令')
+  assert.deepEqual(resumedViaDispatch, [{ id: 'worker-int-2', openDispatchId: 'ctx_worker_999' }])
+  const workerWorking = resWorker.snapshot?.cards.find((c) => c.id === 'worker-int-2')
+  assert.equal(workerWorking?.bucket, 'working')
+  assert.equal(workerWorking?.interruption, undefined)
+
+  // 3. Fallback when adapter doesn't implement resumeSession -> calls sendReply(session, '继续').
+  const fallbackCli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(fallbackCli)
+  const worker2 = await mountWorker(workerModule, { host: mockHost({ settings: { seedExistingDoneOnFirstRun: false } }) })
+  await worker2.request('board.get', { refresh: true })
+  const resFallback = await worker2.request('card.resume', { id: 'worker-int-2' })
+  assert.equal(resFallback.ok, true)
+  assert.equal(resFallback.message, '已发送继续指令')
+  assert.deepEqual(fallbackCli.sentReplies, [{ id: 'worker-int-2', text: '继续' }])
+
+  assert.deepEqual(worker.refusals, [])
+  assert.deepEqual(worker2.refusals, [])
+  await worker.deactivate()
+  await worker2.deactivate()
 })

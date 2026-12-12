@@ -14,6 +14,7 @@ import type {
   BoardSettingsView,
   BoardSnapshot,
   ClearNonBlockingResult,
+  CommandRoomSnapshot,
   DensityMode,
   LiveSession,
   NeedsYouItem,
@@ -21,6 +22,7 @@ import type {
   RecentArrivalsView,
   ReplyDetailResult,
   SnoozeModeSetting,
+  TitleProviderSetting,
   TodoDispatchResult,
   TodoMutationResult,
   TodoSnapshot,
@@ -29,8 +31,20 @@ import type {
   WorklogSnapshot,
   WorkspaceScopeSetting
 } from './protocol'
+import { buildCommandRoomSnapshot } from './commandRoom'
+import {
+  buildTitleContextFromTranscript,
+  emptyTitleLedger,
+  generateSemanticTitle,
+  normalizeTitleLedger,
+  rememberTitle,
+  titleNeedsAiUpgrade,
+  type PersistedTitleLedger,
+  type TitleConfig
+} from './titler'
 import { bareSessionId, createOrcaCliAdapter, type ListSessionsOptions, type OrcaCliAdapter } from './orcaCli'
 import {
+  archiveCard,
   buildCards,
   clearNonBlockingCards,
   emptyStore,
@@ -44,6 +58,7 @@ import {
   reconcileSessions,
   reopenCardToReview,
   snoozeCard,
+  unarchiveCard,
   undoClearCards,
   unsnoozeCard,
   type PersistedReviewStore,
@@ -61,7 +76,9 @@ import {
   type PersistedTodoStore
 } from './todos'
 import {
+  buildAiSummaryAgentPrompt,
   buildWorklogSnapshot,
+  buildWorklogSummary,
   emptyWorklogStore,
   mergeHistorySessions,
   normalizeWorklogStore,
@@ -77,6 +94,7 @@ export const STORE_KEY = 'triage-store-v2'
 export const VIEW_CACHE_KEY = 'board-view-cache-v1'
 export const WORKLOG_STORE_KEY = 'worklog-store-v1'
 export const TODO_STORE_KEY = 'todo-store-v1'
+export const TITLE_LEDGER_KEY = 'title-ledger-v1'
 
 const HUB_RELATIVE_PATH = '.orca-board/OrcaBoard'
 const HISTORY_SYNC_INTERVAL_MS = 3 * 60 * 1000
@@ -110,18 +128,36 @@ const RESUMABLE_AGENTS = new Set([
   'hermes'
 ])
 
-const POLL_VISIBLE_MS = 15_000
-const POLL_HIDDEN_MS = 45_000
+const POLL_ACTIVE_NEEDS_YOU_MS = 4_000
+const POLL_HIDDEN_NEEDS_YOU_MS = 10_000
+const POLL_VISIBLE_MS = 8_000
+const POLL_HIDDEN_MS = 30_000
 const POLL_IDLE_BACKOFF_MS = 60_000
 const SLOW_TRACK_INTERVAL_MS = 60_000
 const DEBOUNCE_MS = 500
+const NEEDS_YOU_FOLLOWUP_MS = 3_500
+const FOCUS_REFRESH_THROTTLE_MS = 1_500
 const UNDO_TTL_MS = 60_000
 const ARRIVAL_HIGHLIGHT_TTL_MS = 25_000
 const OPTIMISTIC_ANSWER_TTL_MS = 90_000
 const REPLY_DETAIL_CACHE_MAX = 100
 
+/** Computes the next poll delay; active `Needs you` items stay on a short cadence and never fall into 60s idle backoff. */
+export function computePollIntervalMs(opts: {
+  panelVisible: boolean
+  consecutiveIdlePolls: number
+  hasActiveNeedsYou: boolean
+}): number {
+  if (opts.hasActiveNeedsYou) {
+    return opts.panelVisible ? POLL_ACTIVE_NEEDS_YOU_MS : POLL_HIDDEN_NEEDS_YOU_MS
+  }
+  if (opts.consecutiveIdlePolls >= 3) return POLL_IDLE_BACKOFF_MS
+  return opts.panelVisible ? POLL_VISIBLE_MS : POLL_HIDDEN_MS
+}
+
 let injectedAdapter: OrcaCliAdapter | null = null
 let injectedLegacyDir: string | null | undefined = undefined
+let injectedTitleGenerator: ((ctx: ReturnType<typeof buildTitleContextFromTranscript>, cfg: TitleConfig) => Promise<string | null>) | null = null
 let activeStop: (() => void) | null = null
 
 /** Test hook: inject a mock Orca CLI adapter so unit tests never spawn real CLI processes. */
@@ -132,6 +168,13 @@ export function __setCliAdapterForTests(adapter: OrcaCliAdapter | null): void {
 /** Test hook: override legacy plugin data directory (`null` disables legacy auto-migration in tests). */
 export function __setLegacyDataDirForTests(dir: string | null | undefined): void {
   injectedLegacyDir = dir
+}
+
+/** Test hook: inject a deterministic title generator so unit tests never call external LLM CLIs. */
+export function __setTitleGeneratorForTests(
+  fn: ((ctx: ReturnType<typeof buildTitleContextFromTranscript>, cfg: TitleConfig) => Promise<string | null>) | null
+): void {
+  injectedTitleGenerator = fn
 }
 
 function resolveLegacyDataDir(isTestAdapter: boolean): string | null {
@@ -180,6 +223,7 @@ function snapshotSemanticDigest(snap: BoardSnapshot): string {
   // Exclude `refreshedAt` and `revision` so identical visual state does not cause redundant panel pushes.
   return JSON.stringify({
     cards: snap.cards,
+    archivedCards: snap.archivedCards ?? [],
     workspaces: snap.workspaces,
     focusedWorkspace: snap.focusedWorkspace,
     focusedWorkspaceId: snap.focusedWorkspaceId ?? null,
@@ -209,6 +253,7 @@ function snapshotCachePersistDigest(snap: BoardSnapshot): string {
     .sort((a, b) => a.id.localeCompare(b.id))
   return JSON.stringify({
     nonWorking,
+    archivedCards: snap.archivedCards ?? [],
     workingStable,
     workspaces: snap.workspaces,
     settings: snap.settings,
@@ -231,6 +276,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   let lastHistorySyncAt = 0
   let todoLoaded = false
   let cachedTodos: PersistedTodoStore = emptyTodoStore()
+  let titleLedgerLoaded = false
+  let cachedTitleLedger: PersistedTitleLedger = emptyTitleLedger()
+  const titleQueue: string[] = []
+  let titleWorkerRunning = false
+  const titleAttemptedAt = new Map<string, number>()
   let liveSessions: LiveSession[] = []
   let liveNeedsYouItems: NeedsYouItem[] = []
   let knownNeedsYouIds = new Set<string>()
@@ -267,6 +317,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let pollTimer: ReturnType<typeof setTimeout> | null = null
   let postAnswerRefreshTimer: ReturnType<typeof setTimeout> | null = null
+  let needsYouFollowupTimer: ReturnType<typeof setTimeout> | null = null
+  let lastFocusRefreshAt = 0
   let refreshInFlight = false
   let refreshPendingOpts: ListSessionsOptions | null = null
   let disposed = false
@@ -482,6 +534,169 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  async function ensureTitleLedgerLoaded(): Promise<PersistedTitleLedger> {
+    if (titleLedgerLoaded) return cachedTitleLedger
+    const raw = await orca.storage.get(TITLE_LEDGER_KEY)
+    cachedTitleLedger = normalizeTitleLedger(raw)
+    titleLedgerLoaded = true
+    return cachedTitleLedger
+  }
+
+  async function persistTitleLedger(next: PersistedTitleLedger): Promise<void> {
+    cachedTitleLedger = next
+    titleLedgerLoaded = true
+    await orca.storage.set(TITLE_LEDGER_KEY, next as never)
+  }
+
+  async function readTitleConfig(): Promise<TitleConfig> {
+    try {
+      const all = await orca.settings.get()
+      const rawProv = String(all.titleProvider || 'auto')
+      const provider: TitleProviderSetting =
+        rawProv === 'claude' || rawProv === 'codex' || rawProv === 'openai-compatible' ? rawProv : 'auto'
+      const apiKey = typeof all.titleApiKey === 'string' ? all.titleApiKey.trim() : ''
+      return {
+        enabled: all.autoTitleEnabled !== false,
+        provider,
+        model: typeof all.titleModel === 'string' ? all.titleModel.trim() : '',
+        apiBaseUrl: typeof all.titleApiBaseUrl === 'string' ? all.titleApiBaseUrl.trim() : '',
+        apiKey
+      }
+    } catch {
+      return { enabled: true, provider: 'auto', model: '', apiBaseUrl: '', apiKey: '' }
+    }
+  }
+
+  async function retitleSessionById(
+    sessionId: string,
+    force = false
+  ): Promise<{ ok: boolean; title?: string; message?: string; snapshot?: BoardSnapshot }> {
+    await ensureStoreLoaded()
+    if (refreshedAt === 0 && liveSessions.length === 0) {
+      await refreshInternal({ track: 'slow', push: false })
+    }
+    const bare = bareSessionId(sessionId)
+    const session = liveSessions.find((s) => bareSessionId(s.id) === bare)
+    if (!session) return { ok: false, message: '未找到该活跃对话' }
+    if (session.isHomeChat) return { ok: false, message: '主聊天不参与自动改标题' }
+    if (!force && (session.hasLiveParent || session.isDispatchedWorkerPrompt || session.isSupervisedWorker)) {
+      return { ok: false, message: '子任务 Worker 不参与自动改标题' }
+    }
+
+    await ensureTitleLedgerLoaded()
+    const ledgerRec = cachedTitleLedger.records[bare]
+    if (!force && !titleNeedsAiUpgrade(session.title, ledgerRec)) {
+      return { ok: false, message: '当前标题无需更新' }
+    }
+
+    if (!cli.readSessionTranscript || !cli.renameSessionTitle) {
+      return { ok: false, message: '当前运行环境不支持会话重命名' }
+    }
+    const messages = await cli.readSessionTranscript(session.id)
+    const ctx = buildTitleContextFromTranscript(messages)
+    if (!ctx.ready && !force) {
+      return { ok: false, message: '对话内容还不够明确，等待后续 1-2 轮再生成标题' }
+    }
+    if (ctx.userSamples.length === 0 && !ctx.assistantSample) {
+      return { ok: false, message: '未读取到可用对话内容' }
+    }
+
+    const cfg = await readTitleConfig()
+    const nextTitle = injectedTitleGenerator
+      ? await injectedTitleGenerator(ctx, cfg)
+      : await generateSemanticTitle(ctx, cfg)
+    if (!nextTitle) {
+      return { ok: false, message: 'AI 未能生成有效标题，请检查模型通道配置' }
+    }
+
+    const renamed = await cli.renameSessionTitle(session, nextTitle)
+    if (!renamed) {
+      return { ok: false, message: '写入 Orca 标题失败' }
+    }
+
+    const now = Date.now()
+    const nextLedger = rememberTitle(cachedTitleLedger, bare, {
+      title: nextTitle,
+      turnCount: ctx.turnCount,
+      updatedAt: now,
+      settled: ctx.richEnough || force
+    })
+    await persistTitleLedger(nextLedger)
+
+    // Synchronize in-memory live session, persisted store record title (without altering bucket/cursor), and board snapshot immediately.
+    liveSessions = liveSessions.map((s) =>
+      bareSessionId(s.id) === bare
+        ? {
+            ...s,
+            title: nextTitle,
+            ...(s.activityTitle !== undefined || s.isBotChat ? { activityTitle: nextTitle } : {})
+          }
+        : s
+    )
+    const existingRec = cachedStore.records[session.id]
+    const nextStore: PersistedReviewStore = existingRec
+      ? {
+          ...cachedStore,
+          records: {
+            ...cachedStore.records,
+            [session.id]: {
+              ...existingRec,
+              title: nextTitle
+            }
+          }
+        }
+      : cachedStore
+    const snapshot = await commitUserMutation(nextStore)
+    return { ok: true, title: nextTitle, message: `已更新标题：${nextTitle}`, snapshot }
+  }
+
+  function enqueueAutoTitle(session: LiveSession): void {
+    if (isTestAdapter || disposed) return
+    if (session.isHomeChat || session.hasLiveParent || session.isDispatchedWorkerPrompt || session.isSupervisedWorker) {
+      return
+    }
+    const bare = bareSessionId(session.id)
+    if (!bare) return
+    const now = Date.now()
+    const lastTry = titleAttemptedAt.get(bare) ?? 0
+    if (now - lastTry < 45_000) return
+    if (titleQueue.includes(bare)) return
+    titleQueue.push(bare)
+    if (!titleWorkerRunning) void drainTitleQueue()
+  }
+
+  async function drainTitleQueue(): Promise<void> {
+    if (titleWorkerRunning || disposed) return
+    titleWorkerRunning = true
+    try {
+      while (titleQueue.length > 0 && !disposed) {
+        const bare = titleQueue.shift()!
+        const cfg = await readTitleConfig()
+        if (!cfg.enabled) break
+        titleAttemptedAt.set(bare, Date.now())
+        try {
+          await retitleSessionById(bare, false)
+        } catch (err) {
+          orca.log(`auto-title skipped for ${bare}: ${(err as Error).message}`)
+        }
+      }
+    } finally {
+      titleWorkerRunning = false
+    }
+  }
+
+  async function buildCommandRoomView(): Promise<CommandRoomSnapshot> {
+    const settings = await readSettings()
+    const bots = cli.listBots ? await cli.listBots() : []
+    return buildCommandRoomSnapshot({
+      bots,
+      sessions: liveSessions,
+      needsYouItems: getActiveNeedsYouItems(Date.now()),
+      hiddenWorkspaces: settings.hiddenWorkspaces,
+      now: Date.now()
+    })
+  }
+
   async function readSettings(): Promise<BoardSettingsView & { seedExistingDoneOnFirstRun: boolean }> {
     try {
       const all = await orca.settings.get()
@@ -491,6 +706,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         all.defaultSnoozeMode === '2h' || all.defaultSnoozeMode === 'tomorrow_9am'
           ? all.defaultSnoozeMode
           : 'until_new_reply'
+      const rawProv = String(all.titleProvider || 'auto')
+      const titleProvider: TitleProviderSetting =
+        rawProv === 'claude' || rawProv === 'codex' || rawProv === 'openai-compatible' ? rawProv : 'auto'
       return {
         workspaceScope: scope,
         defaultDensity,
@@ -498,7 +716,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         showLastReply: all.showLastReply !== false,
         notifyOnReviewReady: all.notifyOnReviewReady === true,
         seedExistingDoneOnFirstRun: all.seedExistingDoneOnFirstRun !== false,
-        hiddenWorkspaces: parseHiddenWorkspaces(all.hiddenWorkspaces)
+        hiddenWorkspaces: parseHiddenWorkspaces(all.hiddenWorkspaces),
+        autoTitleEnabled: all.autoTitleEnabled !== false,
+        titleProvider,
+        titleModel: typeof all.titleModel === 'string' ? all.titleModel.trim() : ''
       }
     } catch {
       return {
@@ -508,7 +729,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         showLastReply: true,
         notifyOnReviewReady: false,
         seedExistingDoneOnFirstRun: true,
-        hiddenWorkspaces: []
+        hiddenWorkspaces: [],
+        autoTitleEnabled: true,
+        titleProvider: 'auto',
+        titleModel: ''
       }
     }
   }
@@ -741,7 +965,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function buildSnapshot(store: PersistedReviewStore): Promise<BoardSnapshot> {
     const fullSettings = await readSettings()
-    const { cards, workspaces, counts } = buildCards(
+    const { cards, archivedCards, workspaces, counts } = buildCards(
       store,
       liveSessions,
       fullSettings.hiddenWorkspaces,
@@ -749,6 +973,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     )
     return {
       cards,
+      archivedCards,
       workspaces,
       focusedWorkspace,
       focusedWorkspaceId,
@@ -860,8 +1085,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   function nextPollIntervalMs(): number {
-    if (consecutiveIdlePolls >= 3) return POLL_IDLE_BACKOFF_MS
-    return panelVisible ? POLL_VISIBLE_MS : POLL_HIDDEN_MS
+    return computePollIntervalMs({
+      panelVisible,
+      consecutiveIdlePolls,
+      hasActiveNeedsYou: getActiveNeedsYouItems().length > 0
+    })
   }
 
   function scheduleNextPoll(): void {
@@ -943,11 +1171,17 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       if (hasNewSession || hasStateTransition) {
         try {
-          const upgraded = await cli.listSessions({ track: 'slow', forceOrchestration: hasWorkingToDone })
+          const [upgraded, refreshedItems] = await Promise.all([
+            cli.listSessions({ track: 'slow', forceOrchestration: hasWorkingToDone }),
+            liveNeedsYouItems.length > 0 || fetchedNeedsYou.length > 0
+              ? cli.listNeedsYouItems().catch(() => fetchedNeedsYou)
+              : Promise.resolve(fetchedNeedsYou)
+          ])
           if (stateRevision !== startRev) {
             return latestSnapshot ?? buildSnapshot(cachedStore)
           }
           fetched = upgraded
+          fetchedNeedsYou = refreshedItems
           effectiveTrack = 'slow'
           lastSlowTrackAt = Date.now()
         } catch (err) {
@@ -980,6 +1214,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
 
     // Update live session & Needs you item tracking maps.
+    const prevNeedsYouSig = [...knownNeedsYouIds].sort().join('|')
     liveSessions = fetched
     liveNeedsYouItems = fetchedNeedsYou
     const activeNeedsYou = getActiveNeedsYouItems(now)
@@ -988,6 +1223,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       : []
     needsYouBaselineEstablished = true
     knownNeedsYouIds = new Set(activeNeedsYou.map((item) => item.id))
+    const nextNeedsYouSig = [...knownNeedsYouIds].sort().join('|')
+    const needsYouChanged = prevNeedsYouSig !== nextNeedsYouSig
 
     reconcileFocusedSession(nextFocused.workspace, nextFocused.workspaceId, nextFocused.terminals)
     knownSessionIds = new Set(fetched.map((s) => s.id))
@@ -996,8 +1233,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     refreshedAt = now
 
     const hasActiveWorking = fetched.some((s) => s.rawState === 'working' || (s.activeChildCount ?? 0) > 0)
+    const hasActiveNeedsYou = activeNeedsYou.length > 0
     const stateDirty = didMigrate || reconciled.dirty
-    if (!stateDirty && !hasActiveWorking) {
+    if (!stateDirty && !hasActiveWorking && !hasActiveNeedsYou && !needsYouChanged) {
       consecutiveIdlePolls += 1
     } else {
       consecutiveIdlePolls = 0
@@ -1042,6 +1280,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     if (reconciled.newlyInReview.length > 0 && !isTestAdapter) {
+      if (fullSettings.autoTitleEnabled !== false) {
+        for (const s of reconciled.newlyInReview) {
+          enqueueAutoTitle(s)
+        }
+      }
       void ensureWorklogLoaded().then(async () => {
         let wl = cachedWorklog
         let wlChanged = false
@@ -1079,7 +1322,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     await updateStatusBar(snapshot.counts)
     if (viewChanged) {
       lastPublishedDigest = digest
-      if (push) orca.panels.post('board.changed', snapshot)
+      if (push) {
+        orca.panels.post('board.changed', snapshot)
+        if (!isTestAdapter) {
+          void buildCommandRoomView()
+            .then((roomSnap) => orca.panels.post('room.changed', roomSnap))
+            .catch(() => undefined)
+        }
+      }
     }
 
     return snapshot
@@ -1166,11 +1416,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     return refreshInternal({ track: 'slow', forceOrchestration: true, push: false })
   })
 
-  orca.panels.handle('panel.visibility', async ({ visible }) => {
+  orca.panels.handle('panel.visibility', async ({ visible, forceRefresh }) => {
     const nextVisible = Boolean(visible)
     const becameVisible = nextVisible && !panelVisible
     panelVisible = nextVisible
+    const now = Date.now()
+    const shouldForce = Boolean(forceRefresh) && nextVisible && now - lastFocusRefreshAt >= FOCUS_REFRESH_THROTTLE_MS
+    if (shouldForce) {
+      lastFocusRefreshAt = now
+      consecutiveIdlePolls = 0
+      if (isTestAdapter) {
+        await refreshInternal({ track: 'fast', push: true })
+      } else {
+        enqueueCoalescedRefresh({ track: 'fast' })
+      }
+      return { ok: true }
+    }
     if (becameVisible && !isTestAdapter) {
+      lastFocusRefreshAt = now
       consecutiveIdlePolls = 0
       enqueueCoalescedRefresh({ track: 'fast' })
     } else if (!isTestAdapter) {
@@ -1264,6 +1527,34 @@ export default function activate(orca: OrcaWorkerApi): void {
     const nextStore = reopenCardToReview(cachedStore, session, Date.now())
     const snapshot = await commitUserMutation(nextStore)
     return { ok: true, message: '已移回待审', snapshot }
+  })
+
+  orca.panels.handle('card.archive', async ({ id }): Promise<ActionResult> => {
+    await ensureStoreLoaded()
+    if (refreshedAt === 0 && liveSessions.length === 0) {
+      await refreshInternal({ track: 'slow', push: false })
+    }
+    const rec = cachedStore.records[id]
+    if (!rec || rec.bucket !== 'done') {
+      return { ok: false, message: '仅支持归档已完成的对话' }
+    }
+    const nextStore = archiveCard(cachedStore, id, Date.now())
+    const snapshot = await commitUserMutation(nextStore)
+    return { ok: true, message: '已归档', snapshot }
+  })
+
+  orca.panels.handle('card.unarchive', async ({ id }): Promise<ActionResult> => {
+    await ensureStoreLoaded()
+    if (refreshedAt === 0 && liveSessions.length === 0) {
+      await refreshInternal({ track: 'slow', push: false })
+    }
+    const rec = cachedStore.records[id]
+    if (!rec || !rec.archivedAt) {
+      return { ok: false, message: '该对话未处于归档状态' }
+    }
+    const nextStore = unarchiveCard(cachedStore, id, Date.now())
+    const snapshot = await commitUserMutation(nextStore)
+    return { ok: true, message: '已还原至已完成', snapshot }
   })
 
   orca.panels.handle('board.clearNonBlocking', async ({ sessionIds }): Promise<ClearNonBlockingResult> => {
@@ -1486,6 +1777,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             rawState: 'working',
             updatedAt: now,
             stateStartedAt: now,
+            interruption: undefined,
             prompt: text.trim(),
             promptMailType: undefined,
             isAgentLaunchedDelegation: undefined,
@@ -1497,6 +1789,42 @@ export default function activate(orca: OrcaWorkerApi): void {
     consecutiveIdlePolls = 0
     const snapshot = await commitUserMutation(nextStore)
     return { ok: true, message: sent.message, snapshot }
+  })
+
+  orca.panels.handle('card.resume', async ({ id }): Promise<ActionResult> => {
+    await ensureStoreLoaded()
+    if (refreshedAt === 0 && liveSessions.length === 0) {
+      await refreshInternal({ track: 'slow', push: false })
+    }
+    const original = liveSessions.find((s) => s.id === id)
+    if (!original) return { ok: false, message: '该对话已关闭或不存在' }
+    const sent = cli.resumeSession
+      ? await cli.resumeSession(original)
+      : await cli.sendReply(original, '继续')
+    if (!sent.ok) {
+      return { ok: false, message: sent.message || '发送继续指令失败' }
+    }
+    const now = Date.now()
+    const nextStore = markCardWorking(cachedStore, original, now)
+    liveSessions = liveSessions.map((s) =>
+      s.id === id
+        ? {
+            ...s,
+            rawState: 'working',
+            updatedAt: now,
+            stateStartedAt: now,
+            interruption: undefined,
+            prompt: '继续',
+            promptMailType: undefined,
+            isAgentLaunchedDelegation: undefined,
+            delegatedLaunchTargetSessionId: undefined,
+            delegatedReviewerName: undefined
+          }
+        : s
+    )
+    consecutiveIdlePolls = 0
+    const snapshot = await commitUserMutation(nextStore)
+    return { ok: true, message: '已发送继续指令', snapshot }
   })
 
   orca.panels.handle('item.answer', async ({ id, answer }): Promise<ActionResult> => {
@@ -1640,6 +1968,58 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
+  orca.panels.handle('worklog.summarize', async (input) => {
+    await ensureWorklogLoaded()
+    await ensureTodosLoaded()
+    if (lastHistorySyncAt === 0 && !isTestAdapter) {
+      await syncHistoryIntoWorklog(false)
+    }
+    return buildWorklogSummary(Object.values(cachedWorklog.entries), {
+      range: input?.range ?? 'today',
+      date: input?.date,
+      project: input?.project,
+      now: Date.now(),
+      liveCards: latestSnapshot?.cards ?? [],
+      todos: Object.values(cachedTodos.items)
+    })
+  })
+
+  orca.panels.handle('worklog.aiSummarizeWithAgent', async (input) => {
+    await ensureWorklogLoaded()
+    await ensureTodosLoaded()
+    const report = buildWorklogSummary(Object.values(cachedWorklog.entries), {
+      range: input?.range ?? 'today',
+      date: input?.date,
+      project: input?.project,
+      now: Date.now(),
+      liveCards: latestSnapshot?.cards ?? [],
+      todos: Object.values(cachedTodos.items)
+    })
+    const workspaces = await listHostWorkspaces()
+    const target =
+      (focusedWorkspaceId ? workspaces.find((w) => w.id === focusedWorkspaceId) : undefined) ??
+      (focusedWorkspace ? workspaces.find((w) => w.name === focusedWorkspace) : undefined) ??
+      workspaces[0]
+    if (!target) {
+      return { ok: false, message: '请先在 Orca 中打开至少一个工作区，再调用本机 Agent 生成深度总结' }
+    }
+    const agent = (input?.agent || '').trim() || 'antigravity'
+    try {
+      const launched = await orca.host.call('agent.launch', {
+        workspaceId: target.id,
+        agent,
+        prompt: buildAiSummaryAgentPrompt(report)
+      })
+      return {
+        ok: true,
+        terminalId: launched.terminalId,
+        message: `已派发给 ${agent} 在「${target.name}」生成【${report.rangeLabel}】深度 AI 总结`
+      }
+    } catch (err) {
+      return { ok: false, message: `调用 Agent 生成总结失败：${(err as Error).message}` }
+    }
+  })
+
   orca.panels.handle('todo.get', async (): Promise<TodoSnapshot> => {
     return buildTodoSnapshotView()
   })
@@ -1744,6 +2124,56 @@ export default function activate(orca: OrcaWorkerApi): void {
     return openHubInEditor()
   })
 
+  orca.panels.handle('room.get', async (input): Promise<CommandRoomSnapshot> => {
+    if (input?.refresh || (refreshedAt === 0 && liveSessions.length === 0)) {
+      await refreshInternal({ track: 'slow', forceOrchestration: true, push: false })
+    }
+    return buildCommandRoomView()
+  })
+
+  orca.panels.handle('room.openTarget', async (input): Promise<ActionResult> => {
+    if (input?.sessionId) {
+      const hit = liveSessions.find((s) => bareSessionId(s.id) === bareSessionId(input.sessionId))
+      if (hit) {
+        if ((hit.isBotChat ?? Boolean(hit.botName && !hit.ownerBotName)) && hit.botName) {
+          const focused = await cli.focusBotChat(hit.botName, hit.id)
+          if (focused.ok) return { ok: true }
+        }
+        return cli.focusSession(hit)
+      }
+    }
+    if (input?.botName) {
+      const botChat = liveSessions.find((s) => s.isBotChat && (s.botName === input.botName || s.workspace === input.botName))
+      if (botChat) {
+        const focused = await cli.focusBotChat(input.botName, botChat.id)
+        if (focused.ok) return { ok: true }
+        return cli.focusSession(botChat)
+      }
+    }
+    if (input?.workspaceId) {
+      try {
+        await orca.host.call('workspace.open', { workspaceId: input.workspaceId })
+        return { ok: true }
+      } catch (err) {
+        return { ok: false, message: `打开工作区失败：${(err as Error).message}` }
+      }
+    }
+    return { ok: false, message: '该节点当前暂无可跳转的活动窗口' }
+  })
+
+  orca.panels.handle('title.retitle', async (input) => {
+    if (!input?.sessionId) return { ok: false, message: '缺少会话 ID' }
+    return retitleSessionById(input.sessionId, input.force !== false)
+  })
+
+  orca.commands.register('retitle-active', async () => {
+    if (focusedSessionId) {
+      const res = await retitleSessionById(focusedSessionId, true)
+      return res.ok ? `已生成新标题：${res.title}` : res.message || '未能生成标题'
+    }
+    return '未检测到当前聚焦对话，请先点击任意对话标签'
+  })
+
   orca.commands.register('open-hub', async () => {
     const res = await openHubInEditor()
     return res.ok ? '已打开 Orca Board Pro 全屏大看板' : res.message || '打开大看板失败'
@@ -1757,6 +2187,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   const subAgent = orca.events.on('agent.status.changed', () => {
     consecutiveIdlePolls = 0
     scheduleDebouncedRefresh({ track: 'fast' })
+    // When a Bot transitions to `working` after the user replies in chat, it typically updates the
+    // `Needs you` item to `in-progress` a few seconds later without firing a dedicated item event.
+    if (!isTestAdapter && !disposed && getActiveNeedsYouItems().length > 0) {
+      if (needsYouFollowupTimer) clearTimeout(needsYouFollowupTimer)
+      needsYouFollowupTimer = setTimeout(() => {
+        needsYouFollowupTimer = null
+        if (!disposed && getActiveNeedsYouItems().length > 0) {
+          enqueueCoalescedRefresh({ track: 'fast' })
+        }
+      }, NEEDS_YOU_FOLLOWUP_MS)
+    }
   })
 
   const subWs = orca.events.on('workspace.changed', (ev) => {
@@ -1802,6 +2243,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (debounceTimer) clearTimeout(debounceTimer)
     if (pollTimer) clearTimeout(pollTimer)
     if (postAnswerRefreshTimer) clearTimeout(postAnswerRefreshTimer)
+    if (needsYouFollowupTimer) clearTimeout(needsYouFollowupTimer)
     clearArrivalTimer()
     subAgent.dispose()
     subWs.dispose()

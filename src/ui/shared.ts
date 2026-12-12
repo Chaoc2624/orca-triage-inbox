@@ -1,6 +1,6 @@
 // Shared UI helpers for Orca Board Pro HTML frames: XSS escaping, Odometer rolling numbers,
 // time/date formatting, lightweight Markdown rendering, and current-window focus resolution.
-import type { ReviewCard, TodoPriority, TodoStatus } from '../protocol'
+import type { NeedsYouQuestion, ReviewCard, TaskStepItem, TodoPriority, TodoStatus } from '../protocol'
 
 export interface FocusContext {
   focusedSessionId?: string | null
@@ -133,6 +133,44 @@ export function formatDuration(sinceMs: number, now = Date.now()): string {
   return remMin > 0 ? `${hrs}小时${remMin}分` : `${hrs}小时`
 }
 
+export type WorkingDurationTier = 'normal' | 'warm' | 'warn' | 'critical'
+
+const WORKING_DOT_PULSE_PERIOD_MS: Record<WorkingDurationTier, number> = {
+  normal: 1600,
+  warm: 2200,
+  warn: 2800,
+  critical: 3600
+}
+
+const WORKING_SHEEN_PERIOD_MS: Record<WorkingDurationTier, number> = {
+  normal: 1800,
+  warm: 2800,
+  warn: 4200,
+  critical: 6500
+}
+
+/** Classifies a working card's elapsed runtime into 4 heat tiers for the status dot, timer, and subtask sheen. */
+export function resolveWorkingDurationTier(elapsedMs: number): WorkingDurationTier {
+  if (!Number.isFinite(elapsedMs) || elapsedMs < 300_000) return 'normal'
+  if (elapsedMs < 720_000) return 'warm'
+  if (elapsedMs < 1_500_000) return 'warn'
+  return 'critical'
+}
+
+/**
+ * Resolves the animation period (ms) for a running working card so motion slows monotonically with age:
+ * normal (<5m) -> warm (5-12m) -> warn (12-25m) -> critical (>=25m).
+ * Matches CSS `--dot-pulse-period` (quiet Plan B parent status dot pulse) and `--sheen-period` (subtask shimmer sweep).
+ */
+export function resolveWorkingAnimationPeriodMs(
+  tier: WorkingDurationTier | string | null | undefined,
+  isSubtask: boolean
+): number {
+  const normalized: WorkingDurationTier =
+    tier === 'warm' || tier === 'warn' || tier === 'critical' ? tier : 'normal'
+  return isSubtask ? WORKING_SHEEN_PERIOD_MS[normalized] : WORKING_DOT_PULSE_PERIOD_MS[normalized]
+}
+
 export function formatClock(ms: number): string {
   if (!ms || ms <= 0) return '--:--'
   const d = new Date(ms)
@@ -153,6 +191,159 @@ export function formatTodoDate(ms: number, now = Date.now()): string {
     return `${d.getMonth() + 1}/${d.getDate()} ${clock}`
   }
   return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`
+}
+
+const LEGACY_TITLE_PREFIX_RE =
+  /^(?:\d{4}\s*[|｜]\s*)?(?:探索|优化|修复|新建|文档|重构|调研|测试|部署|排查|设计|开发|配置|讨论|咨询|分析|总结)\s*[|｜]\s*/
+const LEGACY_DATE_PREFIX_RE = /^\d{4}\s*[|｜]\s*/
+
+/** Strips legacy ChatStamp prefixes (`1211 | 探索 | `) for clean display. */
+export function stripLegacyTitlePrefix(raw: string): string {
+  let s = (raw || '').trim()
+  if (!s) return ''
+  s = s.replace(LEGACY_TITLE_PREFIX_RE, '').trim()
+  s = s.replace(LEGACY_DATE_PREFIX_RE, '').trim()
+  return s
+}
+
+/**
+ * Dynamic frontend-only relative date+time prefix for chat titles:
+ * Today -> `今天 HH:mm`, Yesterday -> `昨天 HH:mm`, 2 days ago -> `前天 HH:mm`, older -> `M/D HH:mm`.
+ */
+export function formatDynamicTimePrefix(ms: number, now = Date.now()): string {
+  if (!ms || ms <= 0) return ''
+  const dayStr = formatLocalDayString(ms)
+  const today = formatLocalDayString(now)
+  const yest = formatLocalDayString(now - 24 * 60 * 60 * 1000)
+  const beforeYest = formatLocalDayString(now - 2 * 24 * 60 * 60 * 1000)
+  const clock = formatClock(ms)
+  if (dayStr === today) return `今天 ${clock}`
+  if (dayStr === yest) return `昨天 ${clock}`
+  if (dayStr === beforeYest) return `前天 ${clock}`
+  const d = new Date(ms)
+  const nowDate = new Date(now)
+  if (d.getFullYear() === nowDate.getFullYear()) {
+    return `${d.getMonth() + 1}/${d.getDate()} ${clock}`
+  }
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()} ${clock}`
+}
+
+/** Resolves the subtle dynamic frontend time prefix for a card title, or empty string when omitted. */
+export function resolveSmartTitlePrefix(
+  title: string,
+  timestampMs: number,
+  opts?: { skipTime?: boolean; now?: number }
+): string {
+  const clean = stripLegacyTitlePrefix(title) || title || '未命名对话'
+  const isSpecial = /^(?:主聊天|Home)$/i.test(clean)
+  if (opts?.skipTime || isSpecial || !timestampMs || timestampMs <= 0) {
+    return ''
+  }
+  return formatDynamicTimePrefix(timestampMs, opts?.now)
+}
+
+/** Renders a card title with a subtle dynamic frontend time prefix + clean AI/semantic topic text. */
+export function renderSmartTitleHtml(title: string, timestampMs: number, opts?: { skipTime?: boolean; now?: number }): string {
+  const clean = stripLegacyTitlePrefix(title) || title || '未命名对话'
+  const prefix = resolveSmartTitlePrefix(title, timestampMs, opts)
+  if (!prefix) return `<span class="title-text">${esc(clean)}</span>`
+  return `<span class="title-time">${esc(prefix)}</span><span class="title-text">${esc(clean)}</span>`
+}
+
+/** Renders the retitling skeleton state while preserving the left dynamic time prefix unchanged. */
+export function renderRetitlingTitleHtml(
+  title: string,
+  timestampMs: number,
+  opts?: { skipTime?: boolean; now?: number }
+): string {
+  const prefix = resolveSmartTitlePrefix(title, timestampMs, opts)
+  const timeHtml = prefix ? `<span class="title-time">${esc(prefix)}</span>` : ''
+  return `${timeHtml}<span class="title-skeleton" role="status" aria-label="正在提炼标题"></span>`
+}
+
+export interface TaskStepsSummary {
+  total: number
+  done: number
+  inProgress: number
+  failed: number
+  skipped: number
+  pending: number
+  percent: number
+  allDone: boolean
+  hasFailed: boolean
+  currentStep: TaskStepItem | null
+}
+
+/** Computes progress counters, completion/failure flags, and the active step summary for a checklist. */
+export function summarizeTaskSteps(steps: readonly TaskStepItem[] | undefined): TaskStepsSummary | null {
+  if (!steps || steps.length === 0) return null
+  let done = 0
+  let inProgress = 0
+  let failed = 0
+  let skipped = 0
+  let pending = 0
+  let firstInProgress: TaskStepItem | null = null
+  let firstFailed: TaskStepItem | null = null
+
+  for (const step of steps) {
+    if (step.status === 'done') {
+      done += 1
+    } else if (step.status === 'in_progress') {
+      inProgress += 1
+      if (!firstInProgress) firstInProgress = step
+    } else if (step.status === 'failed') {
+      failed += 1
+      if (!firstFailed) firstFailed = step
+    } else if (step.status === 'skipped') {
+      skipped += 1
+    } else {
+      pending += 1
+    }
+  }
+
+  const total = steps.length
+  const percent = Math.max(0, Math.min(100, Math.round((done / total) * 100)))
+  const allDone = failed === 0 && inProgress === 0 && pending === 0 && done > 0
+  const hasFailed = failed > 0
+  const currentStep = firstInProgress ?? firstFailed
+
+  return {
+    total,
+    done,
+    inProgress,
+    failed,
+    skipped,
+    pending,
+    percent,
+    allDone,
+    hasFailed,
+    currentStep
+  }
+}
+
+/** Formats a clear origin label for worklog entries so Bots always name the specific Bot and projects show workspace. */
+export function formatWorklogOrigin(entry: { project: string; workspace?: string | null }): string {
+  const proj = (entry.project || '').trim()
+  const ws = (entry.workspace || '').trim()
+  const hasWs = Boolean(ws && ws !== '未分组工作区' && ws !== '未分组项目' && ws !== proj)
+  if (proj === 'Bots') {
+    return hasWs ? `Bot · ${ws}` : 'Bots'
+  }
+  if (hasWs) {
+    return `${proj} / ${ws}`
+  }
+  return proj || ws || '独立会话'
+}
+
+/** Maps a raw tool name from Orca worktree ps into a compact Chinese execution hint. */
+export function formatExecutingToolLabel(toolName?: string): string {
+  const t = (toolName || '').toLowerCase()
+  if (!t) return '执行中'
+  if (/bash|command|terminal|shell|exec|run_/.test(t)) return '执行中 · 命令'
+  if (/edit|write|patch|apply|replace/.test(t)) return '执行中 · 改文件'
+  if (/read|grep|search|find|glob|list|view|outline/.test(t)) return '执行中 · 查代码'
+  if (/browser|web|fetch|curl|shot/.test(t)) return '执行中 · 网页'
+  return '执行中'
 }
 
 export function formatLocalDayString(ms: number): string {
@@ -182,6 +373,39 @@ export function formatShortDay(dateStr: string, now = Date.now()): { top: string
   return { top, num: String(d || 1) }
 }
 
+/**
+ * Tracks unread `review` card arrivals for the Review tab highlight & sheen sweep.
+ * - While viewing the Review tab, marks all current review cards as seen (no highlight).
+ * - Prunes cards that left `review` so a card returning to `review` later highlights again.
+ * - While on any other tab/mode, highlights whenever any review card is not yet in `seenReviewIds`.
+ */
+export function syncUnreadReviewState(
+  reviewCards: readonly Pick<ReviewCard, 'id' | 'kind' | 'needsDecision'>[],
+  seenReviewIds: Set<string>,
+  isViewingReviewTab: boolean
+): { hasUnread: boolean; hasUnreadDanger: boolean; unreadCount: number } {
+  const liveIds = new Set(reviewCards.map((c) => c.id))
+  for (const id of [...seenReviewIds]) {
+    if (!liveIds.has(id)) seenReviewIds.delete(id)
+  }
+  if (isViewingReviewTab) {
+    for (const id of liveIds) seenReviewIds.add(id)
+    return { hasUnread: false, hasUnreadDanger: false, unreadCount: 0 }
+  }
+  let unreadCount = 0
+  let hasUnreadDanger = false
+  for (const card of reviewCards) {
+    if (seenReviewIds.has(card.id)) continue
+    unreadCount += 1
+    if (card.needsDecision || card.kind === 'item') hasUnreadDanger = true
+  }
+  return {
+    hasUnread: unreadCount > 0,
+    hasUnreadDanger,
+    unreadCount
+  }
+}
+
 export function projectColorVar(name: string): string {
   let h = 0
   for (let i = 0; i < name.length; i += 1) {
@@ -205,21 +429,235 @@ export function todoPriorityLabel(priority: TodoPriority): string {
   return map[priority]
 }
 
-/** Lightweight sanitized Markdown -> HTML renderer for expanded replies and notes. */
+/** Clean single/multi-line preview text stripped of raw Markdown syntax and long link targets/paths. */
+export function compactMarkdownPreview(md: string, maxLen = 140): string {
+  const cleaned = (md || '')
+    .replace(/```[\s\S]*?```/g, ' [代码段] ')
+    .replace(/```[\s\S]*$/g, ' [代码段] ')
+    .replace(/\[([^\]]+)\]\(<[^>\n]+>\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)\n]*$/g, '$1')
+    .replace(/file:\/\/\/\S+/gi, '')
+    .replace(/`([^`\n]+)`/g, '$1')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s*>\s?/gm, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return ''
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen).trimEnd()}…` : cleaned
+}
+
+function safeDecodeTarget(target: string): string {
+  try {
+    return decodeURIComponent(target)
+  } catch {
+    return target
+  }
+}
+
+function isLocalPathTarget(target: string): boolean {
+  return (
+    target.startsWith('/') ||
+    target.startsWith('~/') ||
+    target.startsWith('./') ||
+    target.startsWith('../') ||
+    /^file:\/\//i.test(target) ||
+    /^[a-zA-Z]:[\\/]/.test(target)
+  )
+}
+
+/** Sanitizes and renders inline Markdown (code spans, safe links / local path pills, bold, recommended badges). */
+export function renderInlineMarkdown(raw: string): string {
+  if (!raw) return ''
+  const tokens: string[] = []
+  const stash = (html: string): string => {
+    const idx = tokens.push(html) - 1
+    return `\u0000MDTOK${idx}\u0000`
+  }
+
+  // 1. Protect inline code first so brackets/asterisks inside code are never parsed as links/bold.
+  let work = raw.replace(/`([^`\n]+)`/g, (_m, code: string) => stash(`<code>${esc(code)}</code>`))
+
+  // 2. Render Markdown links `[label](target)` cleanly without dumping long file paths into prose.
+  work = work.replace(
+    /\[([^\]\n]+)\]\(([^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)/g,
+    (_m, rawLabel: string, rawTarget: string) => {
+      const label = rawLabel.trim()
+      const target = rawTarget.trim().replace(/^<|>$/g, '')
+      if (!label) return ''
+      if (/^https?:\/\//i.test(target)) {
+        return stash(
+          `<a class="md-link" href="${esc(target)}" target="_blank" rel="noopener noreferrer" title="${esc(target)}">${esc(label)}</a>`
+        )
+      }
+      if (isLocalPathTarget(target)) {
+        const displayPath = safeDecodeTarget(target.replace(/^file:\/\//i, ''))
+        return stash(
+          `<button type="button" class="md-file-link" data-copy-path="${esc(displayPath)}" title="点击复制路径：${esc(displayPath)}">${esc(label)}</button>`
+        )
+      }
+      return stash(`<span class="md-link-text">${esc(label)}</span>`)
+    }
+  )
+
+  // 3. Escape all remaining raw text against XSS, then apply bold & `(recommended)` badge.
+  let html = esc(work)
+  html = html.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+  html = html.replace(/(?:^|\s)(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)(?=$|\s|[.,，。;；!！?？])/gi, (m) => {
+    const leading = m.startsWith(' ') ? ' ' : ''
+    return `${leading}<span class="md-rec-badge">推荐</span>`
+  })
+
+  return html.replace(/\u0000MDTOK(\d+)\u0000/g, (_m, idxStr: string) => tokens[Number(idxStr)] ?? '')
+}
+
+/** Lightweight sanitized Markdown -> HTML renderer supporting paragraphs, headings, quotes, ordered/unordered/nested lists, inline code, links, bold, and fenced code blocks. */
 export function renderSimpleMarkdown(md: string): string {
-  const escaped = esc(md || '')
-  const withCodeBlocks = escaped.replace(/```[^\n]*\n([\s\S]*?)```/g, (_m, code: string) => `<pre><code>${code}</code></pre>`)
-  const blocks = withCodeBlocks.split(/\n{2,}/)
-  return blocks
-    .map((block) => {
-      if (block.startsWith('<pre>')) return block
-      const inline = block
-        .replace(/`([^`\n]+)`/g, '<code>$1</code>')
-        .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
-        .replace(/\n/g, '<br />')
-      return `<p>${inline}</p>`
-    })
-    .join('')
+  const normalized = (md || '').replace(/\r\n?/g, '\n').trim()
+  if (!normalized) return ''
+
+  const codeBlocks: string[] = []
+  const withPlaceholders = normalized.replace(/```[^\n]*\n([\s\S]*?)```/g, (_m, code: string) => {
+    const idx = codeBlocks.push(`<pre><code>${esc(code)}</code></pre>`) - 1
+    return `\n\n\u0000MDBLK${idx}\u0000\n\n`
+  })
+
+  const lines = withPlaceholders.split('\n')
+  const out: string[] = []
+  let i = 0
+
+  while (i < lines.length) {
+    const line = lines[i]
+    const trimmed = line.trim()
+    if (!trimmed) {
+      i += 1
+      continue
+    }
+
+    const blkMatch = trimmed.match(/^\u0000MDBLK(\d+)\u0000$/)
+    if (blkMatch) {
+      out.push(codeBlocks[Number(blkMatch[1])] ?? '')
+      i += 1
+      continue
+    }
+
+    // Heading (`# `, `## `, `### `)
+    const headingMatch = trimmed.match(/^#{1,3}\s+(.+)$/)
+    if (headingMatch) {
+      out.push(`<div class="md-h">${renderInlineMarkdown(headingMatch[1])}</div>`)
+      i += 1
+      continue
+    }
+
+    // Blockquote (`> ...`)
+    if (/^>\s?/.test(trimmed)) {
+      const qLines: string[] = []
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        qLines.push(lines[i].trim().replace(/^>\s?/, ''))
+        i += 1
+      }
+      out.push(`<blockquote class="md-quote">${qLines.map((l) => renderInlineMarkdown(l)).join('<br />')}</blockquote>`)
+      continue
+    }
+
+    // Ordered list (`1. ...`) with optional nested bullet sub-items (`   - ...`).
+    if (/^\s*\d+[.、)]\s+/.test(line)) {
+      const items: string[] = []
+      while (i < lines.length) {
+        const cur = lines[i]
+        const m = cur.match(/^\s*\d+[.、)]\s+(.+)$/)
+        if (!m) break
+        const itemLines = [renderInlineMarkdown(m[1].trim())]
+        const subItems: string[] = []
+        i += 1
+        while (i < lines.length) {
+          const next = lines[i]
+          if (!next.trim()) {
+            // Allow a blank line between numbered list items if the next non-blank line continues the list.
+            let peek = i + 1
+            while (peek < lines.length && !lines[peek].trim()) peek += 1
+            if (peek < lines.length && /^\s*\d+[.、)]\s+/.test(lines[peek])) {
+              i = peek
+            }
+            break
+          }
+          const subMatch = next.match(/^\s+[-*•]\s+(.+)$/)
+          if (subMatch) {
+            subItems.push(`<li>${renderInlineMarkdown(subMatch[1].trim())}</li>`)
+            i += 1
+            continue
+          }
+          if (/^\s*\d+[.、)]\s+/.test(next) || /^\s*[-*•]\s+/.test(next) || /^#{1,3}\s+/.test(next.trim())) {
+            break
+          }
+          if (/^\s{2,}\S/.test(next)) {
+            itemLines.push(renderInlineMarkdown(next.trim()))
+            i += 1
+            continue
+          }
+          break
+        }
+        const subHtml = subItems.length > 0 ? `<ul class="md-ul md-sub-ul">${subItems.join('')}</ul>` : ''
+        items.push(`<li>${itemLines.join('<br />')}${subHtml}</li>`)
+      }
+      out.push(`<ol class="md-ol">${items.join('')}</ol>`)
+      continue
+    }
+
+    // Unordered list (`- ...`, `* ...`, `• ...`)
+    if (/^\s*[-*•]\s+/.test(line)) {
+      const items: string[] = []
+      while (i < lines.length) {
+        const m = lines[i].match(/^\s*[-*•]\s+(.+)$/)
+        if (!m) break
+        items.push(`<li>${renderInlineMarkdown(m[1].trim())}</li>`)
+        i += 1
+      }
+      out.push(`<ul class="md-ul">${items.join('')}</ul>`)
+      continue
+    }
+
+    // Paragraph (consecutive plain lines until blank line or block starter)
+    const paraLines: string[] = []
+    while (i < lines.length) {
+      const cur = lines[i]
+      const t = cur.trim()
+      if (!t) break
+      if (
+        /^\u0000MDBLK\d+\u0000$/.test(t) ||
+        /^#{1,3}\s+/.test(t) ||
+        /^>\s?/.test(t) ||
+        /^\s*\d+[.、)]\s+/.test(cur) ||
+        /^\s*[-*•]\s+/.test(cur)
+      ) {
+        break
+      }
+      paraLines.push(renderInlineMarkdown(cur.trim()))
+      i += 1
+    }
+    if (paraLines.length > 0) {
+      out.push(`<p>${paraLines.join('<br />')}</p>`)
+    }
+  }
+
+  return out.join('')
+}
+
+/** Formats multi-question selections into a concise, unambiguous answer string for the owning Bot. */
+export function formatMultiQuestionAnswer(
+  questions: readonly NeedsYouQuestion[],
+  selections: ReadonlyMap<number, number>
+): string {
+  const lines: string[] = []
+  for (let i = 0; i < questions.length; i += 1) {
+    const q = questions[i]
+    const chosenIdx = selections.has(i) ? selections.get(i)! : typeof q.recommended === 'number' ? q.recommended : -1
+    const opt = chosenIdx >= 0 ? q.options[chosenIdx] : undefined
+    if (!opt) continue
+    lines.push(`${i + 1}. ${opt.label}`)
+  }
+  return lines.join('\n')
 }
 
 /** Renders static Odometer HTML markup for a non-negative integer. */
@@ -288,5 +726,39 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     return ok
   } catch {
     return false
+  }
+}
+
+export interface TooltipPositionInput {
+  anchorLeft: number
+  anchorTop: number
+  anchorBottom: number
+  tipWidth: number
+  tipHeight: number
+  viewportWidth: number
+  viewportHeight: number
+  margin?: number
+  gap?: number
+}
+
+/** Computes viewport-clamped fixed coordinates for a floating title tooltip with breathing gap. */
+export function computeTitleTooltipPosition(input: TooltipPositionInput): { left: number; top: number; placement: 'above' | 'below' } {
+  const margin = input.margin ?? 8
+  const gap = input.gap ?? 8
+  const maxLeft = Math.max(margin, input.viewportWidth - input.tipWidth - margin)
+  const left = Math.round(Math.max(margin, Math.min(input.anchorLeft, maxLeft)))
+  const spaceAbove = input.anchorTop - margin
+  if (spaceAbove >= input.tipHeight + gap) {
+    return {
+      left,
+      top: Math.round(Math.max(margin, input.anchorTop - input.tipHeight - gap)),
+      placement: 'above'
+    }
+  }
+  const maxTop = Math.max(margin, input.viewportHeight - input.tipHeight - margin)
+  return {
+    left,
+    top: Math.round(Math.max(margin, Math.min(maxTop, input.anchorBottom + gap))),
+    placement: 'below'
   }
 }

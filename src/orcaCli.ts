@@ -2,15 +2,20 @@
 // authoritative Bot topic titles & Home Chat resolution, native chat tab/bot focus, reply reading, and quick replies.
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import type {
   LiveSession,
   NeedsYouItem,
   NeedsYouQuestion,
   NeedsYouQuestionOption,
-  RawAgentState
+  RawAgentState,
+  SessionInterruption,
+  TaskStepItem,
+  TaskStepStatus
 } from './protocol'
+import type { BotCatalogRow } from './commandRoom'
+import type { TranscriptMessage } from './titler'
 
 export interface FocusNativeChatOptions {
   initialDelayMs?: number
@@ -37,7 +42,11 @@ export interface OrcaCliAdapter {
     options?: FocusNativeChatOptions
   ): Promise<{ ok: boolean; via?: 'tab' | 'sidebar'; error?: string }>
   sendReply(session: LiveSession, text: string): Promise<{ ok: boolean; message?: string }>
+  resumeSession?(session: LiveSession): Promise<{ ok: boolean; via?: 'dispatch' | 'agent_send'; message?: string }>
   readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; error?: string }>
+  listBots?(): Promise<BotCatalogRow[]>
+  readSessionTranscript?(sessionId: string): Promise<TranscriptMessage[]>
+  renameSessionTitle?(session: Pick<LiveSession, 'id' | 'kind' | 'paneKey' | 'botName'>, title: string): Promise<boolean>
 }
 
 export interface BotChatsMeta {
@@ -133,6 +142,50 @@ export function bareSessionId(id: string | null | undefined): string {
     .replace(/^orca_session_id:/i, '')
     .trim()
     .toLowerCase()
+}
+
+/**
+ * Updates cached Bot chat titles (`botMetaCache`) and cached `worktree ps` activity titles in place
+ * right after a successful session rename so subsequent fast/slow polls never overwrite the new title with stale cache.
+ */
+export function syncCachedSessionTitle(
+  botMetaCache: Map<string, BotChatsMeta>,
+  worktrees: readonly RawPsWorktree[],
+  sessionId: string,
+  nextTitle: string,
+  botName?: string
+): void {
+  const bare = bareSessionId(sessionId)
+  const clean = (nextTitle || '').trim()
+  if (!bare || !clean) return
+
+  let updatedBotMeta = false
+  for (const [key, meta] of botMetaCache.entries()) {
+    const matchesBot = Boolean(botName && key.trim().toLowerCase() === botName.trim().toLowerCase())
+    if (meta.titlesById.has(bare) || matchesBot) {
+      const nextTitles = new Map(meta.titlesById)
+      nextTitles.set(bare, clean)
+      botMetaCache.set(key, { ...meta, titlesById: nextTitles })
+      updatedBotMeta = true
+    }
+  }
+  if (!updatedBotMeta && botName && botName.trim()) {
+    const cleanBot = botName.trim()
+    const existing = botMetaCache.get(cleanBot)
+    if (existing) {
+      const nextTitles = new Map(existing.titlesById)
+      nextTitles.set(bare, clean)
+      botMetaCache.set(cleanBot, { ...existing, titlesById: nextTitles })
+    }
+  }
+
+  for (const w of worktrees) {
+    for (const a of w.agents ?? []) {
+      if (bareSessionId(a.orcaSessionId) === bare) {
+        a.activity = { ...(a.activity ?? {}), title: clean }
+      }
+    }
+  }
 }
 
 export function formatSessionRef(sessionId: string): string {
@@ -308,8 +361,14 @@ type RawPsAgent = {
   paneKey?: string
   parentPaneKey?: string | null
   state?: string
+  interrupted?: boolean | null
+  mainAgent?: {
+    state?: string | null
+    outcome?: string | null
+  } | null
   prompt?: string | null
   stateStartedAt?: number | null
+  toolName?: string | null
   children?: RawPsChild[]
   activity?: { title?: string | null } | null
 }
@@ -411,6 +470,13 @@ export type RawBotItemRow = {
   createdAt?: number | null
 }
 
+export type RawBotItemAsk = {
+  context?: string | null
+  comment?: string | null
+  text?: string | null
+  questions?: RawBotItemQuestion[] | null
+}
+
 export type RawBotItemEvent = {
   id?: string | null
   kind?: string | null
@@ -420,39 +486,74 @@ export type RawBotItemEvent = {
     from?: string | null
     to?: string | null
     questions?: RawBotItemQuestion[] | null
+    ask?: RawBotItemAsk | null
   } | null
   at?: number | null
 }
 
-function parseQuestionOption(raw: RawBotItemOption): NeedsYouQuestionOption | null {
+const RECOMMENDED_SUFFIX_RE = /\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/i
+
+export function isNeedsYouStatus(status: string | null | undefined): boolean {
+  const norm = (status || '').trim().toLowerCase()
+  return norm === 'needs_you' || norm === 'needs-you'
+}
+
+function preserveLines(raw: string | null | undefined): string {
+  return (raw || '').replace(/\r\n?/g, '\n').trim()
+}
+
+function stripRecommendedSuffix(text: string): { text: string; isRecommended: boolean } {
+  if (RECOMMENDED_SUFFIX_RE.test(text)) {
+    return { text: text.replace(RECOMMENDED_SUFFIX_RE, '').trim(), isRecommended: true }
+  }
+  return { text: text.trim(), isRecommended: false }
+}
+
+function parseQuestionOption(raw: RawBotItemOption): { option: NeedsYouQuestionOption; isRecommended: boolean } | null {
   if (typeof raw === 'string') {
-    const trimmed = raw.trim()
+    const trimmed = preserveLines(raw)
     if (!trimmed) return null
     const pipeIdx = trimmed.indexOf('|')
     if (pipeIdx > 0) {
-      const label = trimmed.slice(0, pipeIdx).trim()
-      const detail = trimmed.slice(pipeIdx + 1).trim()
-      return label ? (detail ? { label, detail } : { label }) : null
+      const labelInfo = stripRecommendedSuffix(trimmed.slice(0, pipeIdx))
+      const detailInfo = stripRecommendedSuffix(trimmed.slice(pipeIdx + 1))
+      if (!labelInfo.text) return null
+      return {
+        option: detailInfo.text ? { label: labelInfo.text, detail: detailInfo.text } : { label: labelInfo.text },
+        isRecommended: labelInfo.isRecommended || detailInfo.isRecommended
+      }
     }
-    return { label: trimmed }
+    const labelInfo = stripRecommendedSuffix(trimmed)
+    return labelInfo.text ? { option: { label: labelInfo.text }, isRecommended: labelInfo.isRecommended } : null
   }
   if (!raw || typeof raw !== 'object') return null
-  const label = (raw.label || raw.text || '').trim()
-  if (!label) return null
-  const detail = (raw.detail || raw.hint || '').trim()
-  return detail ? { label, detail } : { label }
+  const labelInfo = stripRecommendedSuffix(preserveLines(raw.label || raw.text || ''))
+  if (!labelInfo.text) return null
+  const detailInfo = stripRecommendedSuffix(preserveLines(raw.detail || raw.hint || ''))
+  return {
+    option: detailInfo.text ? { label: labelInfo.text, detail: detailInfo.text } : { label: labelInfo.text },
+    isRecommended: labelInfo.isRecommended || detailInfo.isRecommended
+  }
 }
 
 function parseSingleQuestion(raw: RawBotItemQuestion | null | undefined): NeedsYouQuestion | null {
   if (!raw || typeof raw !== 'object') return null
-  const prompt = (raw.prompt || raw.ask || raw.text || raw.question || '').trim()
-  const options = Array.isArray(raw.options)
-    ? raw.options.map(parseQuestionOption).filter((o): o is NeedsYouQuestionOption => Boolean(o))
+  const prompt = preserveLines(raw.prompt || raw.ask || raw.text || raw.question || '')
+  const parsedOptions = Array.isArray(raw.options)
+    ? raw.options
+        .map(parseQuestionOption)
+        .filter((o): o is { option: NeedsYouQuestionOption; isRecommended: boolean } => Boolean(o))
     : []
+  const options = parsedOptions.map((o) => o.option)
   if (!prompt && options.length === 0) return null
   const rawRec = typeof raw.recommended === 'number' && Number.isInteger(raw.recommended) ? raw.recommended : null
+  const inferredRec = parsedOptions.findIndex((o) => o.isRecommended)
   const recommended =
-    rawRec !== null && rawRec >= 0 && rawRec < options.length ? rawRec : null
+    rawRec !== null && rawRec >= 0 && rawRec < options.length
+      ? rawRec
+      : inferredRec >= 0
+        ? inferredRec
+        : null
   return {
     prompt: prompt || '请选择处理方案：',
     options,
@@ -462,8 +563,84 @@ function parseSingleQuestion(raw: RawBotItemQuestion | null | undefined): NeedsY
 }
 
 /**
+ * Fallback parser for legacy/plain-text ask payloads that bundle context and numbered option blocks together.
+ * Preserves newlines in context and only splits numbered questions that carry explicit `- ` option lines.
+ */
+export function extractStructuredFromAskText(rawText: string): {
+  context: string
+  questions: NeedsYouQuestion[]
+} | null {
+  const normalized = preserveLines(rawText)
+  if (!normalized || !normalized.includes('\n')) return null
+  const lines = normalized.split('\n')
+
+  const parsedBlocks: { startLine: number; question: NeedsYouQuestion }[] = []
+  let i = 0
+  while (i < lines.length) {
+    const qMatch = lines[i].match(/^\s*\d+[.、)]\s+(.+)$/)
+    if (!qMatch) {
+      i += 1
+      continue
+    }
+    const startLine = i
+    const promptLines = [qMatch[1].trim()]
+    let j = i + 1
+    const options: NeedsYouQuestionOption[] = []
+    let recommended: number | null = null
+
+    while (j < lines.length) {
+      const line = lines[j]
+      if (!line.trim()) {
+        if (options.length > 0) break
+        j += 1
+        continue
+      }
+      const optMatch = line.match(/^\s*[-*•]\s+(.+)$/)
+      if (optMatch) {
+        const parsedOpt = parseQuestionOption(optMatch[1])
+        if (parsedOpt) {
+          if (parsedOpt.isRecommended && recommended === null) recommended = options.length
+          options.push(parsedOpt.option)
+        }
+        j += 1
+        continue
+      }
+      if (/^\s*\d+[.、)]\s+/.test(line)) break
+      if (options.length === 0) {
+        promptLines.push(line.trim())
+        j += 1
+        continue
+      }
+      break
+    }
+
+    if (options.length > 0) {
+      parsedBlocks.push({
+        startLine,
+        question: {
+          prompt: promptLines.join('\n').trim(),
+          options,
+          ...(recommended !== null ? { recommended } : {})
+        }
+      })
+      i = j
+    } else {
+      i += 1
+    }
+  }
+
+  if (parsedBlocks.length === 0) return null
+  const context = lines.slice(0, parsedBlocks[0].startLine).join('\n').trim()
+  return {
+    context,
+    questions: parsedBlocks.map((b) => b.question)
+  }
+}
+
+/**
  * Parses a raw Orca Bot `Needs you` item (and optional `orca bot item show` events) into a structured `NeedsYouItem`.
- * Handles both inline `item.question` shapes and event-log `commented` entries carrying `data.questions`.
+ * Strictly enforces live `needs_you` status, extracts `ev.data.ask.{context, questions}` and legacy `ev.data.questions`,
+ * and preserves original newlines for structured Markdown rendering.
  */
 export function parseNeedsYouItem(
   raw: RawBotItemRow,
@@ -473,6 +650,22 @@ export function parseNeedsYouItem(
   const num = typeof raw.number === 'number' && Number.isFinite(raw.number) ? raw.number : 0
   const uid = (raw.uid || '').trim()
   if (num <= 0 && !uid) return null
+
+  // Guard #1: strictly reject items whose current live status is not `needs_you` / `needs-you`.
+  if (typeof raw.status === 'string' && raw.status.trim() && !isNeedsYouStatus(raw.status)) {
+    return null
+  }
+
+  // Guard #2: if `showEvents` has a newer status transition leaving `needs_you`, reject stale item immediately.
+  if (Array.isArray(showEvents) && showEvents.length > 0) {
+    for (let i = showEvents.length - 1; i >= 0; i -= 1) {
+      const ev = showEvents[i]
+      if (ev.kind === 'status' && typeof ev.data?.to === 'string' && ev.data.to.trim()) {
+        if (!isNeedsYouStatus(ev.data.to)) return null
+        break
+      }
+    }
+  }
 
   const botName = (raw.owner?.name || fallbackBotName || '').trim() || 'Bot'
   const botId = (raw.owner?.botId || '').trim() || undefined
@@ -491,16 +684,18 @@ export function parseNeedsYouItem(
 
   let context = ''
   const questions: NeedsYouQuestion[] = []
+  let inlineQuestionText = ''
 
   // 1. Parse inline `item.question` if provided by `bot item list`.
-  if (typeof raw.question === 'string' && raw.question.trim()) {
-    questions.push({ prompt: raw.question.trim(), options: [] })
+  if (typeof raw.question === 'string' && preserveLines(raw.question)) {
+    inlineQuestionText = preserveLines(raw.question)
+    questions.push({ prompt: inlineQuestionText, options: [] })
   } else if (raw.question && typeof raw.question === 'object') {
     const qObj = raw.question
-    if (typeof qObj.comment === 'string' && qObj.comment.trim()) {
-      context = qObj.comment.trim()
-    } else if (typeof qObj.context === 'string' && qObj.context.trim()) {
-      context = qObj.context.trim()
+    if (typeof qObj.comment === 'string' && preserveLines(qObj.comment)) {
+      context = preserveLines(qObj.comment)
+    } else if (typeof qObj.context === 'string' && preserveLines(qObj.context)) {
+      context = preserveLines(qObj.context)
     }
     if (Array.isArray(qObj.questions) && qObj.questions.length > 0) {
       for (const q of qObj.questions) {
@@ -513,51 +708,91 @@ export function parseNeedsYouItem(
     }
   }
 
-  // 2. Enrich from `orca bot item show` events (most authoritative source for `comment` + `questions[].options/recommended`).
+  // 2. Enrich from `orca bot item show` events (most authoritative source for `ask.{context, questions}` and legacy `questions`).
   if (Array.isArray(showEvents) && showEvents.length > 0) {
-    // Find latest status transition to `needs_you` to scope relevant comment/questions.
     let latestNeedsYouIdx = -1
     for (let i = showEvents.length - 1; i >= 0; i -= 1) {
       const ev = showEvents[i]
-      if (ev.kind === 'status' && (ev.data?.to === 'needs_you' || ev.data?.to === 'needs-you')) {
+      if (ev.kind === 'status' && isNeedsYouStatus(ev.data?.to)) {
         latestNeedsYouIdx = i
         break
       }
     }
     const scanStart = latestNeedsYouIdx >= 0 ? latestNeedsYouIdx : showEvents.length - 1
     let eventQuestions: NeedsYouQuestion[] = []
-    let eventContext = ''
+    let eventAskContext = ''
+    let eventTextFallback = ''
     for (let i = scanStart; i >= 0; i -= 1) {
       const ev = showEvents[i]
       // Stop if we walk past an earlier owner answer or earlier status transition.
       if (i < scanStart && ev.kind === 'status') break
       if (ev.kind === 'commented' && ev.actor?.kind === 'owner') break
       if (ev.kind === 'commented' && ev.data) {
-        if (Array.isArray(ev.data.questions) && ev.data.questions.length > 0 && eventQuestions.length === 0) {
-          eventQuestions = ev.data.questions
-            .map((q) => parseSingleQuestion(q))
-            .filter((q): q is NeedsYouQuestion => Boolean(q))
+        const askObj = ev.data.ask
+        const rawQuestions =
+          Array.isArray(askObj?.questions) && askObj.questions.length > 0
+            ? askObj.questions
+            : Array.isArray(ev.data.questions) && ev.data.questions.length > 0
+              ? ev.data.questions
+              : null
+        if (rawQuestions && eventQuestions.length === 0) {
+          eventQuestions = rawQuestions
+            .map((q: RawBotItemQuestion) => parseSingleQuestion(q))
+            .filter((q: NeedsYouQuestion | null): q is NeedsYouQuestion => Boolean(q))
         }
-        if (typeof ev.data.text === 'string' && ev.data.text.trim() && !eventContext) {
-          eventContext = ev.data.text.trim()
+        const askCtx = preserveLines(askObj?.context || askObj?.comment || askObj?.text || '')
+        if (askCtx && !eventAskContext) {
+          eventAskContext = askCtx
         }
-        if (eventQuestions.length > 0 && eventContext) break
+        const plainText = preserveLines(ev.data.text || '')
+        if (plainText && !eventTextFallback) {
+          eventTextFallback = plainText
+        }
+        if (eventQuestions.length > 0 && (eventAskContext || eventTextFallback)) break
       }
     }
     if (eventQuestions.length > 0) {
       questions.length = 0
       questions.push(...eventQuestions)
     }
-    if (eventContext && !context) {
-      context = eventContext
+    if (eventAskContext) {
+      context = eventAskContext
+    } else if (eventTextFallback && !context) {
+      context = eventTextFallback
     }
   }
 
-  if (!context && typeof raw.description === 'string' && raw.description.trim()) {
-    context = raw.description.trim()
+  // 3. Fallback: if no structured options were extracted yet, split plain multi-line numbered question/option text cleanly.
+  const hasStructuredOptions = questions.some((q) => q.options.length > 0)
+  if (!hasStructuredOptions) {
+    const candidateText =
+      (context && context.includes('\n') ? context : '') ||
+      (inlineQuestionText && inlineQuestionText.includes('\n') ? inlineQuestionText : '') ||
+      (questions[0]?.prompt && questions[0].prompt.includes('\n') ? questions[0].prompt : '')
+    const split = candidateText ? extractStructuredFromAskText(candidateText) : null
+    if (split && split.questions.length > 0) {
+      if (split.context) context = split.context
+      else if (context === candidateText) context = ''
+      questions.length = 0
+      questions.push(...split.questions)
+    }
   }
 
-  const questionSummary = questions[0]?.prompt || (typeof raw.question === 'string' ? raw.question.trim() : '') || undefined
+  // Avoid showing identical full text twice in both `context` and `questions[0].prompt`.
+  if (
+    context &&
+    questions.length === 1 &&
+    questions[0].options.length === 0 &&
+    preserveLines(questions[0].prompt) === preserveLines(context)
+  ) {
+    questions.length = 0
+  }
+
+  if (!context && typeof raw.description === 'string' && preserveLines(raw.description)) {
+    context = preserveLines(raw.description)
+  }
+
+  const questionSummary = questions[0]?.prompt || inlineQuestionText || undefined
 
   return {
     id: num > 0 ? `item:${num}` : `item:${uid}`,
@@ -700,6 +935,162 @@ function normalizeDispatchHandle(id: string | null | undefined): string {
 function extractIncarnationSessionId(incarnation: string | null | undefined): string {
   const m = (incarnation || '').trim().match(/^structured:([a-f0-9-]+)$/i)
   return m ? m[1].toLowerCase() : ''
+}
+
+const CLOSED_DISPATCH_STATES = new Set([
+  'closed',
+  'completed',
+  'succeeded',
+  'settled',
+  'abandoned',
+  'stopped',
+  'done',
+  'cancelled',
+  'canceled'
+])
+
+export function isWorkerDispatchClosed(w: RawWorkerRow): boolean {
+  const candidates = [w.dispatchStatus, w.workerState, w.state]
+  for (const raw of candidates) {
+    const norm = (raw || '').trim().toLowerCase()
+    if (norm && CLOSED_DISPATCH_STATES.has(norm)) return true
+  }
+  return false
+}
+
+export const INTERRUPTION_RECENCY_WINDOW_MS = 12 * 60 * 60 * 1000
+export const OPEN_DISPATCH_INTERRUPTION_WINDOW_MS = 24 * 60 * 60 * 1000
+
+export interface DetectSessionInterruptionInput {
+  rawState: RawAgentState
+  activeChildCount?: number
+  interrupted?: boolean | null
+  turnOutcome?: string | null
+  mainAgentOutcome?: string | null
+  dbTurnOutcome?: string | null
+  turnState?: string | null
+  lastAssistantMessage?: string | null
+  taskSteps?: readonly TaskStepItem[] | null
+  updatedAt?: number | null
+  now?: number
+  openDispatchId?: string | null
+}
+
+const QUOTA_ERROR_RE =
+  /(?:individual quota reached|quota exceeded|out of quota|usage limit reached|hit (?:your|the) (?:usage |rate )?limit|rate[_ ]limit(?:ed| exceeded)?|too many requests|http\s*429|\b429\b[^\n]{0,40}(?:rate|quota|limit)|insufficient[_ ]quota|billing hard limit|配额已用尽|额度已耗尽|额度不足)/i
+
+const NETWORK_ERROR_RE =
+  /(?:there was a network issue|network error|connection (?:reset|refused|closed|lost|dropped)|econnreset|econnrefused|etimedout|enotfound|socket hang up|fetch failed|request timed out|gateway timeout|timed out(?:\s+(?:waiting|after|while|connecting))?|service unavailable|bad gateway|server restart(?:ed|ing)?|upstream connect error|stream disconnected|broken pipe|网络中断|网络连接失败|连接超时|请求超时)/i
+
+const CANCELLED_ERROR_RE =
+  /(?:stopped without reporting|turn was (?:cancelled|canceled|interrupted)|interrupted by user|aborted by user|process exited unexpectedly)/i
+
+const GENERIC_FAILURE_ERROR_RE =
+  /(?:please try again(?:\s+later)?|unexpected error occurred|internal server error|an error occurred while)/i
+
+const STRONG_SYSTEM_ERROR_RE =
+  /(?:individual quota reached|quota exceeded|there was a network issue|stopped without reporting|insufficient[_ ]quota|rate[_ ]limit exceeded|server restart(?:ed|ing)?|please try again(?:\s+later)?)/i
+
+function compactInterruptionDetail(text: string | null | undefined, maxLen = 140): string | undefined {
+  const cleaned = (text || '').replace(/\s+/g, ' ').trim()
+  if (!cleaned) return undefined
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen).trimEnd()}…` : cleaned
+}
+
+function looksLikeErrorReply(msg: string): boolean {
+  if (!msg) return false
+  if (msg.includes('```')) return false
+  const lineCount = msg.split(/\r?\n/).length
+  if (lineCount > 8) return false
+  return msg.length <= 420
+}
+
+/**
+ * Pure detector for abnormal session interruptions (quota/network/cancelled/failed/stalled steps).
+ * Never flags actively working sessions, sessions waiting on active children, or normal human-decision waits (`blocked`/`waiting`).
+ */
+export function detectSessionInterruption(input: DetectSessionInterruptionInput): SessionInterruption | undefined {
+  if (input.rawState !== 'done') return undefined
+  if ((input.activeChildCount ?? 0) > 0) return undefined
+
+  const now = typeof input.now === 'number' && Number.isFinite(input.now) ? input.now : Date.now()
+  const updatedAt = typeof input.updatedAt === 'number' && Number.isFinite(input.updatedAt) ? input.updatedAt : 0
+  const hasOpenDispatch = Boolean(input.openDispatchId && input.openDispatchId.trim())
+  const recencyCapMs = hasOpenDispatch ? OPEN_DISPATCH_INTERRUPTION_WINDOW_MS : INTERRUPTION_RECENCY_WINDOW_MS
+  if (updatedAt > 0 && now - updatedAt > recencyCapMs) {
+    return undefined
+  }
+
+  const msg = (input.lastAssistantMessage || '').trim()
+  const outcomes = [input.turnOutcome, input.mainAgentOutcome, input.dbTurnOutcome]
+    .map((v) => (v || '').trim().toLowerCase())
+    .filter(Boolean)
+  const turnState = (input.turnState || '').trim().toLowerCase()
+
+  const isCancelledSignal =
+    outcomes.some((o) => o === 'cancellation' || o === 'cancelled' || o === 'canceled') ||
+    input.interrupted === true ||
+    turnState === 'interrupted'
+  const isFailedSignal = outcomes.some((o) => o === 'failure' || o === 'failed' || o === 'error')
+  const hasHardSignal = isCancelledSignal || isFailedSignal
+  const isExplicitSuccess = !hasHardSignal && outcomes.some((o) => o === 'success' || o === 'succeeded')
+
+  if (hasHardSignal) {
+    if (msg && QUOTA_ERROR_RE.test(msg)) {
+      return { kind: 'quota', label: '配额不足', detail: compactInterruptionDetail(msg) }
+    }
+    if (msg && NETWORK_ERROR_RE.test(msg)) {
+      return { kind: 'network', label: '网络中断', detail: compactInterruptionDetail(msg) }
+    }
+    if (isCancelledSignal) {
+      return {
+        kind: 'cancelled',
+        label: '意外中止',
+        ...(msg ? { detail: compactInterruptionDetail(msg) } : {})
+      }
+    }
+    return {
+      kind: 'failed',
+      label: '执行失败',
+      ...(msg ? { detail: compactInterruptionDetail(msg) } : {})
+    }
+  }
+
+  // Fallback to assistant message error patterns when hard outcome is absent or when an agent emitted a raw system error message.
+  if (msg && looksLikeErrorReply(msg)) {
+    const allowMsgMatch = !isExplicitSuccess || STRONG_SYSTEM_ERROR_RE.test(msg)
+    if (allowMsgMatch) {
+      if (QUOTA_ERROR_RE.test(msg)) {
+        return { kind: 'quota', label: '配额不足', detail: compactInterruptionDetail(msg) }
+      }
+      if (NETWORK_ERROR_RE.test(msg)) {
+        return { kind: 'network', label: '网络中断', detail: compactInterruptionDetail(msg) }
+      }
+      if (!isExplicitSuccess && CANCELLED_ERROR_RE.test(msg)) {
+        return { kind: 'cancelled', label: '意外中止', detail: compactInterruptionDetail(msg) }
+      }
+      if (!isExplicitSuccess && GENERIC_FAILURE_ERROR_RE.test(msg)) {
+        return { kind: 'failed', label: '执行失败', detail: compactInterruptionDetail(msg) }
+      }
+    }
+  }
+
+  // Fallback to checklist steps: ONLY when there is no explicit `success` outcome
+  // and the session stopped in `done` with an unfinished `in_progress` step within the recency window.
+  if (!isExplicitSuccess) {
+    const inProgressStep = Array.isArray(input.taskSteps)
+      ? input.taskSteps.find((st) => st.status === 'in_progress')
+      : undefined
+    if (inProgressStep) {
+      return {
+        kind: 'stalled',
+        label: '步骤中断',
+        detail: compactInterruptionDetail(inProgressStep.title)
+      }
+    }
+  }
+
+  return undefined
 }
 
 /**
@@ -860,6 +1251,7 @@ export function applyWorktreeHierarchy(
   const handleToSession = new Map<string, LiveSession>()
   const supervisedWorkerIds = new Set<string>()
   const workerRunIdsBySession = new Map<string, Set<string>>()
+  const openDispatchIdBySession = new Map<string, string>()
 
   const registerHandle = (handle: string | null | undefined, target: LiveSession | undefined): boolean => {
     if (!handle || !target) return false
@@ -874,6 +1266,14 @@ export function applyWorktreeHierarchy(
     let added = false
     const sid = bareSessionId(target.id)
     supervisedWorkerIds.add(sid)
+    if (!isWorkerDispatchClosed(w)) {
+      const candidateDispatch = (w.dispatchId || w.resource?.ownerDispatchId || w.resource?.originDispatchId || '')
+        .replace(/^dispatch:/i, '')
+        .trim()
+      if (candidateDispatch && (!openDispatchIdBySession.has(sid) || Boolean(w.dispatchId))) {
+        openDispatchIdBySession.set(sid, candidateDispatch)
+      }
+    }
     if (w.runId) {
       const runKey = w.runId.trim().toLowerCase()
       if (runKey) {
@@ -1349,11 +1749,35 @@ export function applyWorktreeHierarchy(
     const outReplyToIsBot = outReply ? resolvedBotById.has(bareSessionId(outReply.to.id)) : false
     const workerPreamble = prompt ? isOrcaWorkerPreamble(prompt) : false
 
+    const activeToolName =
+      s.rawState === 'working' && typeof ps?.toolName === 'string' && ps.toolName.trim()
+        ? ps.toolName.trim()
+        : s.rawState === 'working' && s.activeToolName
+          ? s.activeToolName
+          : undefined
+
+    const activeChildCount = directChildren + delegatedDescendants + unreadPending
+    const openDispatchId = openDispatchIdBySession.get(sid) || s.openDispatchId
+    const interruption = detectSessionInterruption({
+      rawState: s.rawState,
+      activeChildCount,
+      interrupted: ps?.interrupted,
+      turnOutcome: ps?.mainAgent?.outcome,
+      mainAgentOutcome: ps?.mainAgent?.outcome,
+      turnState: ps?.mainAgent?.state,
+      lastAssistantMessage: s.lastAssistantMessage,
+      taskSteps: s.taskSteps,
+      updatedAt: s.updatedAt,
+      now: nowMs,
+      openDispatchId
+    })
+
+    const { interruption: _dropPrevInterruption, ...sessionBase } = s
     return {
-      ...s,
+      ...sessionBase,
       title: resolvedTitle,
       paneKey,
-      activeChildCount: directChildren + delegatedDescendants + unreadPending,
+      activeChildCount,
       hasLiveParent,
       ...(isSupervisedWorker ? { isSupervisedWorker: true } : {}),
       ...(launchTarget
@@ -1365,6 +1789,7 @@ export function applyWorktreeHierarchy(
       ...(activityTitle ? { activityTitle } : {}),
       ...(prompt ? { prompt } : {}),
       ...(stateStartedAt ? { stateStartedAt } : {}),
+      ...(activeToolName ? { activeToolName } : {}),
       ...(parsed?.mailType ? { promptMailType: parsed.mailType } : {}),
       ...(parsed?.fromSessionId ? { promptMailFromSessionId: parsed.fromSessionId } : {}),
       ...(parsed?.fromRunId ? { promptMailFromRunId: parsed.fromRunId } : {}),
@@ -1374,8 +1799,557 @@ export function applyWorktreeHierarchy(
       ...(delegatedReviewerName ? { delegatedReviewerName } : {}),
       ...(parentSessionId ? { parentSessionId } : {}),
       ...(parentSessionTitle ? { parentSessionTitle } : {}),
-      ...(activeChildSessionIds ? { activeChildSessionIds } : {})
+      ...(activeChildSessionIds ? { activeChildSessionIds } : {}),
+      ...(openDispatchId ? { openDispatchId } : {}),
+      ...(interruption ? { interruption } : {})
     }
+  })
+}
+
+export function parsePendingQuestionPayload(rawPayload: unknown): NeedsYouQuestion[] {
+  const payload =
+    typeof rawPayload === 'string'
+      ? (() => {
+          try {
+            return JSON.parse(rawPayload) as Record<string, unknown>
+          } catch {
+            return null
+          }
+        })()
+      : (rawPayload as Record<string, unknown> | null)
+  if (!payload || typeof payload !== 'object') return []
+  const body = (payload.body ?? payload) as Record<string, unknown>
+  if (!body || typeof body !== 'object') return []
+  const resolution = body.resolution as { state?: string } | undefined
+  if (resolution?.state === 'resolved') return []
+
+  const rawQuestions = Array.isArray(body.questions) ? (body.questions as Array<Record<string, unknown>>) : []
+  const parseOpts = (
+    rawOpts: unknown
+  ): { options: NeedsYouQuestionOption[]; recommended: number | null } => {
+    const arr = Array.isArray(rawOpts) ? (rawOpts as Array<Record<string, unknown> | string>) : []
+    const options: NeedsYouQuestionOption[] = []
+    let recommended: number | null = null
+    for (let i = 0; i < arr.length; i += 1) {
+      const item = arr[i]
+      const rawLabel =
+        typeof item === 'string'
+          ? item.trim()
+          : typeof item?.label === 'string'
+            ? item.label.trim()
+            : ''
+      if (!rawLabel) continue
+      const isRec =
+        /^\s*\(?recommended\)?\s*/i.test(rawLabel) ||
+        /\(recommended\)/i.test(rawLabel) ||
+        /（推荐）|\(推荐\)/.test(rawLabel)
+      if (isRec && recommended === null) recommended = options.length
+      const cleanLabel = rawLabel.replace(/^\s*\(?recommended\)?\s*/i, '').trim() || rawLabel
+      const detail =
+        typeof item === 'object' && item && typeof item.description === 'string' && item.description.trim()
+          ? item.description.trim()
+          : undefined
+      options.push(detail ? { label: cleanLabel, detail } : { label: cleanLabel })
+    }
+    return { options, recommended }
+  }
+
+  const out: NeedsYouQuestion[] = []
+  if (rawQuestions.length > 0) {
+    for (const q of rawQuestions) {
+      const prompt = (typeof q.question === 'string' ? q.question : typeof q.header === 'string' ? q.header : '').trim()
+      if (!prompt) continue
+      const { options, recommended } = parseOpts(q.options)
+      out.push({
+        prompt,
+        options,
+        ...(recommended !== null ? { recommended } : {}),
+        ...(q.multiSelect === true ? { multi: true } : {})
+      })
+    }
+    return out
+  }
+
+  const singlePrompt = typeof body.question === 'string' ? body.question.trim() : ''
+  if (singlePrompt) {
+    const { options, recommended } = parseOpts(body.options)
+    out.push({
+      prompt: singlePrompt,
+      options,
+      ...(recommended !== null ? { recommended } : {})
+    })
+  }
+  return out
+}
+
+function resolveSessionDbPath(): string | null {
+  const envDir = process.env.ORCA_USER_DATA_PATH?.trim()
+  const candidates: string[] = []
+  if (envDir) candidates.push(path.join(envDir, 'agent-session-domain.db'))
+  if (process.platform === 'darwin') {
+    candidates.push(path.join(homedir(), 'Library', 'Application Support', 'orca', 'agent-session-domain.db'))
+  } else if (process.platform === 'win32' && process.env.APPDATA) {
+    candidates.push(path.join(process.env.APPDATA, 'orca', 'agent-session-domain.db'))
+  } else {
+    candidates.push(path.join(homedir(), '.config', 'orca', 'agent-session-domain.db'))
+  }
+  for (const p of candidates) {
+    if (existsSync(p)) return p
+  }
+  return null
+}
+
+/**
+ * Read-only lookup of unresolved `kind='question'` elicitation prompts for currently waiting/blocked sessions.
+ * Only runs when at least one session is actively waiting on user input (usually 0-2 sessions).
+ */
+async function readPendingQuestionsForSessions(
+  sessionIds: readonly string[]
+): Promise<Map<string, NeedsYouQuestion[]>> {
+  const result = new Map<string, NeedsYouQuestion[]>()
+  if (sessionIds.length === 0) return result
+  const dbPath = resolveSessionDbPath()
+  if (!dbPath) return result
+  const bareIds = [...new Set(sessionIds.map((id) => bareSessionId(id)).filter(Boolean))]
+  if (bareIds.length === 0) return result
+
+  const uri = `file:${encodeURI(dbPath)}?mode=ro`
+  const script = [
+    'import json, sqlite3, sys',
+    'uri = sys.argv[1]',
+    'ids = json.loads(sys.argv[2])',
+    'con = sqlite3.connect(uri, uri=True, timeout=1.5)',
+    'out = {}',
+    'for sid in ids:',
+    '    row = con.execute("SELECT lifecycle_state, payload_json FROM journal_items WHERE session_id = ? AND kind = \'question\' ORDER BY rowid DESC LIMIT 1", (sid,)).fetchone()',
+    '    if row and row[0] != "resolved" and row[1]:',
+    '        out[sid] = row[1]',
+    'print(json.dumps(out, ensure_ascii=False))'
+  ].join('\n')
+
+  return new Promise((resolve) => {
+    execFile(
+      'python3',
+      ['-c', script, uri, JSON.stringify(bareIds)],
+      { timeout: 2500, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout?.trim()) {
+          resolve(result)
+          return
+        }
+        try {
+          const parsed = JSON.parse(stdout) as Record<string, string>
+          for (const [sid, raw] of Object.entries(parsed)) {
+            const qs = parsePendingQuestionPayload(raw)
+            if (qs.length > 0) result.set(sid, qs)
+          }
+        } catch {
+          // ignore parse error
+        }
+        resolve(result)
+      }
+    )
+  })
+}
+
+export interface TaskStepTurnPosition {
+  sequence?: number | null
+  ordinal?: number | null
+  rowId?: number | null
+}
+
+export interface TaskStepTurnCheckInput {
+  steps: readonly TaskStepItem[]
+  stepTurnItemId?: string | null
+  derivedTurnItemId?: string | null
+  latestTurnItemId?: string | null
+  stepPos?: TaskStepTurnPosition | null
+  latestTurnPos?: TaskStepTurnPosition | null
+  latestUserPromptPos?: TaskStepTurnPosition | null
+}
+
+export interface TaskStepsLookupEntry {
+  steps: TaskStepItem[]
+  turnItemId?: string | null
+  derivedTurnItemId?: string | null
+  latestTurnItemId?: string | null
+  stepPos?: TaskStepTurnPosition | null
+  latestTurnPos?: TaskStepTurnPosition | null
+  latestUserPromptPos?: TaskStepTurnPosition | null
+  turnOutcome?: string | null
+  turnState?: string | null
+}
+
+function normalizeTaskStepStatus(raw: unknown): TaskStepStatus {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (s === 'done' || s === 'completed' || s === 'complete' || s === 'finished' || s === 'success' || s === 'succeeded') {
+    return 'done'
+  }
+  if (s === 'in_progress' || s === 'in-progress' || s === 'inprogress' || s === 'running' || s === 'active' || s === 'working') {
+    return 'in_progress'
+  }
+  if (s === 'skipped' || s === 'skip' || s === 'cancelled' || s === 'canceled' || s === 'aborted') {
+    return 'skipped'
+  }
+  if (s === 'failed' || s === 'fail' || s === 'error' || s === 'errored') {
+    return 'failed'
+  }
+  return 'pending'
+}
+
+/**
+ * Parse a `journal_items` tool-call payload for real-time task steps.
+ * Supports Antigravity (`update_steps`), Claude Code (`TodoWrite`), and Codex (`update_plan`).
+ */
+export function parseTaskStepsPayload(rawPayload: unknown): TaskStepItem[] {
+  let obj: Record<string, unknown> | null = null
+  if (typeof rawPayload === 'string') {
+    try {
+      const parsed = JSON.parse(rawPayload)
+      if (parsed && typeof parsed === 'object') obj = parsed as Record<string, unknown>
+    } catch {
+      return []
+    }
+  } else if (rawPayload && typeof rawPayload === 'object') {
+    obj = rawPayload as Record<string, unknown>
+  }
+  if (!obj) return []
+
+  const body =
+    obj.body && typeof obj.body === 'object' ? (obj.body as Record<string, unknown>) : obj
+  const toolName = typeof body.name === 'string' ? body.name.trim() : ''
+  const lowerName = toolName.toLowerCase()
+  const input =
+    body.input && typeof body.input === 'object'
+      ? (body.input as Record<string, unknown>)
+      : null
+  if (!input) return []
+
+  let rawList: unknown = null
+  if (lowerName === 'update_steps') {
+    rawList = input.steps
+  } else if (lowerName === 'todowrite') {
+    rawList = input.todos
+  } else if (lowerName === 'update_plan') {
+    rawList = input.plan
+  } else {
+    return []
+  }
+
+  if (!Array.isArray(rawList) || rawList.length === 0) return []
+
+  const out: TaskStepItem[] = []
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const rawTitle =
+      typeof rec.title === 'string' && rec.title.trim()
+        ? rec.title
+        : typeof rec.content === 'string' && rec.content.trim()
+          ? rec.content
+          : typeof rec.step === 'string' && rec.step.trim()
+            ? rec.step
+            : typeof rec.text === 'string' && rec.text.trim()
+              ? rec.text
+              : typeof rec.activeForm === 'string' && rec.activeForm.trim()
+                ? rec.activeForm
+                : ''
+    const title = rawTitle.replace(/\s+/g, ' ').trim()
+    if (!title) continue
+    out.push({
+      title,
+      status: normalizeTaskStepStatus(rec.status)
+    })
+    if (out.length >= 50) break
+  }
+  return out
+}
+
+function toFiniteNum(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null
+}
+
+function compareTurnPositions(
+  a?: TaskStepTurnPosition | null,
+  b?: TaskStepTurnPosition | null
+): number | null {
+  if (!a || !b) return null
+  const pairs: Array<[number | null, number | null]> = [
+    [toFiniteNum(a.sequence), toFiniteNum(b.sequence)],
+    [toFiniteNum(a.ordinal), toFiniteNum(b.ordinal)],
+    [toFiniteNum(a.rowId), toFiniteNum(b.rowId)]
+  ]
+  let comparedAny = false
+  for (const [av, bv] of pairs) {
+    if (av === null || bv === null) continue
+    comparedAny = true
+    if (av !== bv) return av < bv ? -1 : 1
+  }
+  return comparedAny ? 0 : null
+}
+
+/**
+ * Determines whether a session's latest task-step checklist actually belongs to an older turn
+ * and must be discarded so multi-turn chats (especially Bot Home Chats) never leak an earlier task's
+ * checklist onto a brand-new conversation turn (Item 165).
+ *
+ * Rules:
+ * 1. Any real human prompt posted strictly after the step tool-call starts a new user turn -> hide stale steps.
+ * 2. Exact turn-id match (`stepTurn === currentTurn`, where `currentTurn = derivedTurnItemId || latestTurnItemId`) -> keep.
+ * 3. Cross-turn mismatch (`stepTurn !== currentTurn`, or fallback `stepPos < latestTurnPos`):
+ *    - If the checklist is 100% settled (`done` / `skipped`), always hide (regardless of `rawState`).
+ *    - If still in flight (`in_progress` / `pending` / `failed`), keep ONLY when no newer real human prompt
+ *      occurred after the step (e.g., an active coordinator subtask woken up by a child worker's Agent Mail).
+ */
+export function shouldHideStaleTaskSteps(input: TaskStepTurnCheckInput): boolean {
+  if (input.steps.length === 0) return true
+  const allSettled = input.steps.every((st) => st.status === 'done' || st.status === 'skipped')
+
+  const cmpToUserPrompt = compareTurnPositions(input.stepPos, input.latestUserPromptPos)
+  if (cmpToUserPrompt !== null && cmpToUserPrompt < 0) {
+    return true
+  }
+
+  const stepTurn = (input.stepTurnItemId || '').trim()
+  const currentTurn = (input.derivedTurnItemId || '').trim() || (input.latestTurnItemId || '').trim()
+  if (stepTurn && currentTurn) {
+    if (stepTurn === currentTurn) return false
+    return allSettled
+  }
+
+  const cmpToLatestTurn = compareTurnPositions(input.stepPos, input.latestTurnPos)
+  if (cmpToLatestTurn !== null && cmpToLatestTurn < 0) {
+    return allSettled
+  }
+
+  return false
+}
+
+/**
+ * Backward-compatible wrapper checking whether task steps belong to an older turn and should be hidden.
+ */
+export function shouldHideStaleCompletedSteps(
+  steps: readonly TaskStepItem[],
+  _rawState: RawAgentState,
+  turnItemId?: string | null,
+  derivedTurnItemId?: string | null,
+  latestTurnItemId?: string | null,
+  positions?: {
+    stepPos?: TaskStepTurnPosition | null
+    latestTurnPos?: TaskStepTurnPosition | null
+    latestUserPromptPos?: TaskStepTurnPosition | null
+  }
+): boolean {
+  return shouldHideStaleTaskSteps({
+    steps,
+    stepTurnItemId: turnItemId,
+    derivedTurnItemId,
+    latestTurnItemId,
+    stepPos: positions?.stepPos,
+    latestTurnPos: positions?.latestTurnPos,
+    latestUserPromptPos: positions?.latestUserPromptPos
+  })
+}
+
+/**
+ * Single batched read-only SQLite query fetching the latest step-tool call, latest turn anchor/outcome,
+ * and latest real user prompt position per session_id across all requested sessions (zero extra subprocess spawns).
+ */
+async function readTaskStepsForSessions(
+  sessionIds: readonly string[]
+): Promise<Map<string, TaskStepsLookupEntry>> {
+  const result = new Map<string, TaskStepsLookupEntry>()
+  if (sessionIds.length === 0) return result
+  const dbPath = resolveSessionDbPath()
+  if (!dbPath) return result
+  const bareIds = [...new Set(sessionIds.map((id) => bareSessionId(id)).filter(Boolean))]
+  if (bareIds.length === 0) return result
+
+  const uri = `file:${encodeURI(dbPath)}?mode=ro`
+  const script = [
+    'import json, sqlite3, sys',
+    'uri = sys.argv[1]',
+    'ids = json.loads(sys.argv[2])',
+    'con = sqlite3.connect(uri, uri=True, timeout=1.5)',
+    'steps_out = {}',
+    'turns_out = {}',
+    'prompts_out = {}',
+    'CHUNK = 400',
+    'for i in range(0, len(ids), CHUNK):',
+    '    chunk = ids[i:i+CHUNK]',
+    '    ph = ",".join("?" for _ in chunk)',
+    '    step_sql = f"""',
+    '        WITH ranked AS (',
+    '            SELECT',
+    '                ji.session_id,',
+    '                COALESCE(NULLIF(ji.turn_item_id, \'\'), json_extract(ji.payload_json, \'$.turnScope.turnItemId\')) AS step_turn_item_id,',
+    '                cs.derived_turn_item_id,',
+    '                ji.sequence AS step_seq,',
+    '                ji.ordinal AS step_ord,',
+    '                ji.rowid AS step_rowid,',
+    '                ji.payload_json,',
+    '                ROW_NUMBER() OVER (',
+    '                    PARTITION BY ji.session_id',
+    '                    ORDER BY ji.sequence DESC, ji.ordinal DESC, ji.rowid DESC',
+    '                ) AS rn',
+    '            FROM journal_chat_state cs',
+    '            JOIN journal_items ji',
+    '              ON ji.session_id = cs.session_id',
+    '             AND ji.epoch = cs.epoch',
+    '             AND ji.hidden = 0',
+    '             AND ji.kind = \'tool-call\'',
+    '             AND ji.sequence >= cs.context_boundary',
+    '            WHERE cs.session_id IN ({ph})',
+    '              AND json_extract(ji.payload_json, \'$.body.name\') IN (\'update_steps\', \'TodoWrite\', \'update_plan\')',
+    '        )',
+    '        SELECT session_id, step_turn_item_id, derived_turn_item_id, step_seq, step_ord, step_rowid, payload_json',
+    '        FROM ranked',
+    '        WHERE rn = 1',
+    '    """',
+    '    chunk_step_sids = []',
+    '    for sid, turn_id, derived_turn_id, step_seq, step_ord, step_rowid, payload in con.execute(step_sql, chunk):',
+    '        if payload:',
+    '            steps_out[sid] = [turn_id, derived_turn_id, step_seq, step_ord, step_rowid, payload]',
+    '            chunk_step_sids.append(sid)',
+    '    turn_sql = f"""',
+    '        WITH ranked_turns AS (',
+    '            SELECT',
+    '                ji.session_id,',
+    '                ji.item_id AS latest_turn_item_id,',
+    '                ji.sequence AS latest_turn_seq,',
+    '                ji.ordinal AS latest_turn_ord,',
+    '                ji.rowid AS latest_turn_rowid,',
+    '                COALESCE(json_extract(ji.payload_json, \'$.body.outcome\'), json_extract(ji.payload_json, \'$.outcome\')) AS outcome,',
+    '                COALESCE(json_extract(ji.payload_json, \'$.body.state\'), json_extract(ji.payload_json, \'$.state\')) AS state,',
+    '                ROW_NUMBER() OVER (',
+    '                    PARTITION BY ji.session_id',
+    '                    ORDER BY ji.sequence DESC, ji.sequence_index DESC, ji.ordinal DESC, ji.rowid DESC',
+    '                ) AS rn',
+    '            FROM journal_chat_state cs',
+    '            JOIN journal_items ji',
+    '              ON ji.session_id = cs.session_id',
+    '             AND ji.epoch = cs.epoch',
+    '             AND ji.hidden = 0',
+    '             AND ji.kind = \'turn\'',
+    '            WHERE cs.session_id IN ({ph})',
+    '        )',
+    '        SELECT session_id, latest_turn_item_id, latest_turn_seq, latest_turn_ord, latest_turn_rowid, outcome, state',
+    '        FROM ranked_turns',
+    '        WHERE rn = 1',
+    '    """',
+    '    for sid, latest_turn_id, t_seq, t_ord, t_rowid, outcome, state in con.execute(turn_sql, chunk):',
+    '        if latest_turn_id or outcome or state:',
+    '            turns_out[sid] = [latest_turn_id, t_seq, t_ord, t_rowid, outcome, state]',
+    '    if chunk_step_sids:',
+    '        sph = ",".join("?" for _ in chunk_step_sids)',
+    '        prompt_sql = f"""',
+    '            WITH ranked_prompts AS (',
+    '                SELECT',
+    '                    ji.session_id,',
+    '                    ji.sequence AS prompt_seq,',
+    '                    ji.ordinal AS prompt_ord,',
+    '                    ji.rowid AS prompt_rowid,',
+    '                    ROW_NUMBER() OVER (',
+    '                        PARTITION BY ji.session_id',
+    '                        ORDER BY ji.sequence DESC, ji.sequence_index DESC, ji.ordinal DESC, ji.rowid DESC',
+    '                    ) AS rn',
+    '                FROM journal_chat_state cs',
+    '                JOIN journal_items ji',
+    '                  ON ji.session_id = cs.session_id',
+    '                 AND ji.epoch = cs.epoch',
+    '                 AND ji.hidden = 0',
+    '                 AND ji.prompt = 1',
+    '                 AND ji.item_id NOT LIKE \'legacy:%:step%\'',
+    '                 AND COALESCE(json_extract(ji.payload_json, \'$.body.blocks[0].text\'), \'\') NOT LIKE \'──── From:%\'',
+    '                 AND COALESCE(json_extract(ji.payload_json, \'$.body.blocks[0].text\'), \'\') NOT LIKE \'Orca restarted.%\'',
+    '                WHERE cs.session_id IN ({sph})',
+    '            )',
+    '            SELECT session_id, prompt_seq, prompt_ord, prompt_rowid',
+    '            FROM ranked_prompts',
+    '            WHERE rn = 1',
+    '        """',
+    '        for sid, p_seq, p_ord, p_rowid in con.execute(prompt_sql, chunk_step_sids):',
+    '            prompts_out[sid] = [p_seq, p_ord, p_rowid]',
+    'print(json.dumps({"steps": steps_out, "turns": turns_out, "prompts": prompts_out}, ensure_ascii=False))'
+  ].join('\n')
+
+  return new Promise((resolve) => {
+    execFile(
+      'python3',
+      ['-c', script, uri, JSON.stringify(bareIds)],
+      { timeout: 2500, maxBuffer: 6 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout?.trim()) {
+          resolve(result)
+          return
+        }
+        try {
+          const parsed = JSON.parse(stdout) as {
+            steps?: Record<string, [string | null, string | null, number | null, number | null, number | null, string]>
+            turns?: Record<string, [string | null, number | null, number | null, number | null, string | null, string | null]>
+            prompts?: Record<string, [number | null, number | null, number | null]>
+          }
+          const stepsMap = parsed?.steps ?? {}
+          const turnsMap = parsed?.turns ?? {}
+          const promptsMap = parsed?.prompts ?? {}
+          const allSids = new Set<string>([...Object.keys(stepsMap), ...Object.keys(turnsMap)])
+          for (const sid of allSids) {
+            const tuple = stepsMap[sid]
+            const turnTuple = turnsMap[sid]
+            const promptTuple = promptsMap[sid]
+            const rawSteps = Array.isArray(tuple) && tuple.length >= 6 ? parseTaskStepsPayload(tuple[5]) : []
+            const stepTurnItemId = Array.isArray(tuple) ? (tuple[0] ?? null) : null
+            const derivedTurnItemId = Array.isArray(tuple) ? (tuple[1] ?? null) : null
+            const stepPos: TaskStepTurnPosition | null =
+              Array.isArray(tuple) && tuple.length >= 5
+                ? { sequence: tuple[2], ordinal: tuple[3], rowId: tuple[4] }
+                : null
+            const latestTurnItemId = Array.isArray(turnTuple) ? (turnTuple[0] ?? null) : null
+            const latestTurnPos: TaskStepTurnPosition | null =
+              Array.isArray(turnTuple) && turnTuple.length >= 4
+                ? { sequence: turnTuple[1], ordinal: turnTuple[2], rowId: turnTuple[3] }
+                : null
+            const latestUserPromptPos: TaskStepTurnPosition | null =
+              Array.isArray(promptTuple) && promptTuple.length >= 3
+                ? { sequence: promptTuple[0], ordinal: promptTuple[1], rowId: promptTuple[2] }
+                : null
+            const turnOutcome = Array.isArray(turnTuple) ? (turnTuple[4] ?? null) : null
+            const turnState = Array.isArray(turnTuple) ? (turnTuple[5] ?? null) : null
+
+            const steps =
+              rawSteps.length > 0 &&
+              !shouldHideStaleTaskSteps({
+                steps: rawSteps,
+                stepTurnItemId,
+                derivedTurnItemId,
+                latestTurnItemId,
+                stepPos,
+                latestTurnPos,
+                latestUserPromptPos
+              })
+                ? rawSteps
+                : []
+
+            if (steps.length > 0 || turnOutcome || turnState) {
+              result.set(sid, {
+                steps,
+                turnItemId: stepTurnItemId,
+                derivedTurnItemId,
+                latestTurnItemId,
+                stepPos,
+                latestTurnPos,
+                latestUserPromptPos,
+                turnOutcome,
+                turnState
+              })
+            }
+          }
+        } catch {
+          // ignore parse error
+        }
+        resolve(result)
+      }
+    )
   })
 }
 
@@ -1384,9 +2358,15 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
     string,
     { updatedAt: number; promptKey: string; parsed: ParsedDelegatedLaunchPrompt | null }
   >()
+  const taskStepsCache = new Map<
+    string,
+    { updatedAt: number; rawState: RawAgentState; entry: TaskStepsLookupEntry | null }
+  >()
   const botMetaCache = new Map<string, BotChatsMeta>()
-  const itemDetailCache = new Map<string, readonly RawBotItemEvent[]>()
+  const itemDetailCache = new Map<string, { item?: RawBotItemRow; events: readonly RawBotItemEvent[] }>()
+  const cachedItemsByBot = new Map<string, NeedsYouItem[]>()
   let cachedBotNames: string[] = []
+  let cachedBotCatalog: BotCatalogRow[] = []
   let botListFetchedAt = 0
   let cachedNeedsYouItems: NeedsYouItem[] = []
   let cachedWorktrees: RawPsWorktree[] = []
@@ -1576,6 +2556,122 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
     return toFetch
   }
 
+  async function attachSessionDbEnrichments(
+    list: LiveSession[],
+    opts: { fullStepsScan: boolean; nowMs?: number }
+  ): Promise<LiveSession[]> {
+    const nowMs = opts.nowMs ?? Date.now()
+    const liveBareIds = new Set<string>()
+    const waitingIds: string[] = []
+    const stepQueryIds: string[] = []
+    const updatedAtByBare = new Map<string, number>()
+    const rawStateByBare = new Map<string, RawAgentState>()
+    const psByPane = new Map<string, RawPsAgent>()
+    const psBySid = new Map<string, RawPsAgent>()
+    for (const w of cachedWorktrees) {
+      for (const a of w.agents ?? []) {
+        if (a.paneKey) psByPane.set(a.paneKey, a)
+        const aid = bareSessionId(a.orcaSessionId)
+        if (aid) psBySid.set(aid, a)
+      }
+    }
+
+    for (const s of list) {
+      const bare = bareSessionId(s.id)
+      if (!bare) continue
+      liveBareIds.add(bare)
+      updatedAtByBare.set(bare, s.updatedAt || 0)
+      rawStateByBare.set(bare, s.rawState)
+      if (s.rawState === 'waiting' || s.rawState === 'blocked') {
+        waitingIds.push(s.id)
+      }
+      if (s.kind === 'chat') {
+        const cached = taskStepsCache.get(bare)
+        if (
+          opts.fullStepsScan ||
+          s.rawState === 'working' ||
+          !cached ||
+          cached.updatedAt !== (s.updatedAt || 0) ||
+          cached.rawState !== s.rawState
+        ) {
+          stepQueryIds.push(s.id)
+        }
+      }
+    }
+
+    for (const cachedBare of taskStepsCache.keys()) {
+      if (!liveBareIds.has(cachedBare)) taskStepsCache.delete(cachedBare)
+    }
+
+    const [pendingMap, freshStepsMap] = await Promise.all([
+      waitingIds.length > 0 ? readPendingQuestionsForSessions(waitingIds) : Promise.resolve(new Map<string, NeedsYouQuestion[]>()),
+      stepQueryIds.length > 0 ? readTaskStepsForSessions(stepQueryIds) : Promise.resolve(new Map<string, TaskStepsLookupEntry>())
+    ])
+
+    for (const id of stepQueryIds) {
+      const bare = bareSessionId(id)
+      if (!bare) continue
+      taskStepsCache.set(bare, {
+        updatedAt: updatedAtByBare.get(bare) ?? 0,
+        rawState: rawStateByBare.get(bare) ?? 'done',
+        entry: freshStepsMap.get(bare) ?? null
+      })
+    }
+
+    return list.map((s) => {
+      const bare = bareSessionId(s.id)
+      const qs = pendingMap.get(bare)
+      const cachedStep = s.kind === 'chat' ? taskStepsCache.get(bare)?.entry : null
+      const taskSteps =
+        cachedStep &&
+        cachedStep.steps.length > 0 &&
+        !shouldHideStaleCompletedSteps(
+          cachedStep.steps,
+          s.rawState,
+          cachedStep.turnItemId,
+          cachedStep.derivedTurnItemId,
+          cachedStep.latestTurnItemId,
+          {
+            stepPos: cachedStep.stepPos,
+            latestTurnPos: cachedStep.latestTurnPos,
+            latestUserPromptPos: cachedStep.latestUserPromptPos
+          }
+        )
+          ? cachedStep.steps
+          : undefined
+      const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySid.get(bare)
+      const effectiveOutcome = ps?.mainAgent?.outcome || cachedStep?.turnOutcome || null
+      const effectiveTurnState = ps?.mainAgent?.state || cachedStep?.turnState || null
+      const interruption = detectSessionInterruption({
+        rawState: s.rawState,
+        activeChildCount: s.activeChildCount,
+        interrupted: ps?.interrupted,
+        turnOutcome: effectiveOutcome,
+        mainAgentOutcome: ps?.mainAgent?.outcome,
+        dbTurnOutcome: cachedStep?.turnOutcome,
+        turnState: effectiveTurnState,
+        lastAssistantMessage: s.lastAssistantMessage,
+        taskSteps: taskSteps ?? s.taskSteps,
+        updatedAt: s.updatedAt,
+        now: nowMs,
+        openDispatchId: s.openDispatchId
+      })
+      const hasQs = Boolean(qs && qs.length > 0)
+      const interruptionChanged =
+        (interruption?.kind ?? '') !== (s.interruption?.kind ?? '') ||
+        (interruption?.label ?? '') !== (s.interruption?.label ?? '') ||
+        (interruption?.detail ?? '') !== (s.interruption?.detail ?? '')
+      if (!hasQs && !taskSteps && !interruptionChanged) return s
+      const { interruption: _prevInt, ...base } = s
+      return {
+        ...base,
+        ...(hasQs ? { pendingQuestions: qs } : {}),
+        ...(taskSteps ? { taskSteps } : {}),
+        ...(interruption ? { interruption } : {})
+      }
+    })
+  }
+
   return {
     async listSessions(options?: ListSessionsOptions): Promise<LiveSession[]> {
       const track = options?.track ?? (hasSlowBaseline ? 'slow' : 'slow')
@@ -1593,7 +2689,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         for (const [sid, entry] of launchPromptCache.entries()) {
           if (entry.parsed) cachedLaunchDelegations.set(sid, entry.parsed)
         }
-        return applyWorktreeHierarchy(
+        const fastEnriched = applyWorktreeHierarchy(
           sessions,
           cachedWorktrees,
           cachedInbox,
@@ -1603,6 +2699,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
           cachedLaunchDelegations,
           botMetaCache
         )
+        return attachSessionDbEnrichments(fastEnriched, { fullStepsScan: false, nowMs })
       }
 
       // Slow track: run `agent list` + `worktree ps --limit 200` + conditional slim-paged `--full` orchestration
@@ -1739,9 +2836,9 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       }
 
       if (launchDelegations.size === 0) {
-        return initialEnriched
+        return attachSessionDbEnrichments(initialEnriched, { fullStepsScan: true, nowMs })
       }
-      return applyWorktreeHierarchy(
+      const finalEnriched = applyWorktreeHierarchy(
         sessions,
         cachedWorktrees,
         cachedInbox,
@@ -1751,6 +2848,7 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         launchDelegations,
         botMetaCache
       )
+      return attachSessionDbEnrichments(finalEnriched, { fullStepsScan: true, nowMs })
     },
 
     async listNeedsYouItems(): Promise<NeedsYouItem[]> {
@@ -1761,6 +2859,18 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
           if (botsRes.ok) {
             const bots = ((botsRes.result as { bots?: RawBotRow[] } | null)?.bots ?? []) as RawBotRow[]
             cachedBotNames = bots.map((b) => (b.name || '').trim()).filter(Boolean)
+            cachedBotCatalog = bots
+              .filter((b) => Boolean((b.name || '').trim()))
+              .map((b) => {
+                const raw = b as RawBotRow & { id?: string; agent?: string; paused?: boolean; emoji?: string }
+                return {
+                  id: raw.id || `bot:${(raw.name || '').trim()}`,
+                  name: (raw.name || '').trim(),
+                  ...(raw.emoji ? { emoji: raw.emoji } : {}),
+                  ...(raw.agent ? { agent: raw.agent } : {}),
+                  ...(raw.paused ? { paused: true } : {})
+                }
+              })
             botListFetchedAt = nowMs
           }
         }
@@ -1772,46 +2882,71 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
               ['bot', 'item', 'list', '--bot', botName, '--status', 'needs-you', '--json'],
               6000
             )
-            if (!res.ok) return [] as { botName: string; raw: RawBotItemRow }[]
-            const rows = ((res.result as { items?: RawBotItemRow[] } | null)?.items ?? []) as RawBotItemRow[]
-            return rows.map((raw) => ({ botName, raw }))
-          })
-        )
-
-        const rawEntries = perBot.flat()
-        if (rawEntries.length === 0) {
-          cachedNeedsYouItems = []
-          return []
-        }
-
-        const parsed = await Promise.all(
-          rawEntries.map(async ({ botName, raw }) => {
-            const initial = parseNeedsYouItem(raw, undefined, botName)
-            if (!initial) return null
-            const hasRichOptions = initial.questions.some((q) => q.options.length > 0)
-            const needsShowDetail = initial.number > 0 && (!hasRichOptions || !initial.context)
-            if (!needsShowDetail) return initial
-
-            const cacheKey = `${initial.uid || initial.number}:${initial.version}`
-            let events = itemDetailCache.get(cacheKey)
-            if (!events) {
-              const showRes = await runOrcaJson(['bot', 'item', 'show', String(initial.number), '--json'], 6000)
-              if (showRes.ok) {
-                events = ((showRes.result as { events?: RawBotItemEvent[] } | null)?.events ?? []) as RawBotItemEvent[]
-                itemDetailCache.set(cacheKey, events)
-                if (itemDetailCache.size > ITEM_DETAIL_CACHE_MAX) {
-                  const oldest = itemDetailCache.keys().next().value
-                  if (oldest) itemDetailCache.delete(oldest)
-                }
-              }
+            if (!res.ok) {
+              return { botName, ok: false as const, rows: [] as RawBotItemRow[] }
             }
-            return events ? parseNeedsYouItem(raw, events, botName) : initial
+            const rows = ((res.result as { items?: RawBotItemRow[] } | null)?.items ?? []) as RawBotItemRow[]
+            const liveRows = rows.filter((r) => !r.status || isNeedsYouStatus(r.status))
+            return { botName, ok: true as const, rows: liveRows }
           })
         )
 
-        const items = parsed
-          .filter((item): item is NeedsYouItem => Boolean(item))
-          .sort((a, b) => b.updatedAt - a.updatedAt)
+        const allBotItems = await Promise.all(
+          perBot.map(async ({ botName, ok, rows }) => {
+            if (!ok) {
+              return cachedItemsByBot.get(botName) ?? []
+            }
+            if (rows.length === 0) {
+              cachedItemsByBot.set(botName, [])
+              return [] as NeedsYouItem[]
+            }
+
+            const parsed = await Promise.all(
+              rows.map(async (raw) => {
+                const initial = parseNeedsYouItem(raw, undefined, botName)
+                if (!initial) return null
+                const rawHasStructured =
+                  typeof raw.question === 'object' &&
+                  raw.question !== null &&
+                  Array.isArray(raw.question.questions) &&
+                  raw.question.questions.some((q) => Array.isArray(q.options) && q.options.length > 0)
+                const needsShowDetail = initial.number > 0 && (!rawHasStructured || !initial.context)
+                if (!needsShowDetail) return initial
+
+                const cacheKey = `${initial.uid || initial.number}:${initial.version}:${initial.updatedAt}`
+                let detail = itemDetailCache.get(cacheKey)
+                if (!detail) {
+                  const showRes = await runOrcaJson(['bot', 'item', 'show', String(initial.number), '--json'], 6000)
+                  if (showRes.ok) {
+                    const showObj = showRes.result as { item?: RawBotItemRow; events?: RawBotItemEvent[] } | null
+                    const showItem = showObj?.item
+                    const showEvents = (showObj?.events ?? []) as RawBotItemEvent[]
+                    // If the item already transitioned out of `needs_you`, drop it immediately without caching.
+                    if (showItem?.status && !isNeedsYouStatus(showItem.status)) {
+                      itemDetailCache.delete(cacheKey)
+                      return null
+                    }
+                    detail = { item: showItem, events: showEvents }
+                    itemDetailCache.set(cacheKey, detail)
+                    if (itemDetailCache.size > ITEM_DETAIL_CACHE_MAX) {
+                      const oldest = itemDetailCache.keys().next().value
+                      if (oldest) itemDetailCache.delete(oldest)
+                    }
+                  }
+                }
+                if (!detail) return initial
+                const mergedRaw = detail.item ? { ...raw, ...detail.item } : raw
+                return parseNeedsYouItem(mergedRaw, detail.events, botName)
+              })
+            )
+
+            const liveItems = parsed.filter((item): item is NeedsYouItem => Boolean(item))
+            cachedItemsByBot.set(botName, liveItems)
+            return liveItems
+          })
+        )
+
+        const items = allBotItems.flat().sort((a, b) => b.updatedAt - a.updatedAt)
         cachedNeedsYouItems = items
         return items
       } catch {
@@ -1963,6 +3098,37 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       return { ok: true, message: '已发送回复，状态已切回进行中' }
     },
 
+    async resumeSession(session: LiveSession): Promise<{ ok: boolean; via?: 'dispatch' | 'agent_send'; message?: string }> {
+      const dispatchRef = normalizeDispatchHandle(session.openDispatchId)
+      if (dispatchRef) {
+        const res = await runOrcaJson(
+          [
+            'orchestration',
+            'send',
+            '--from',
+            'plugin:triage-inbox',
+            '--to',
+            dispatchRef,
+            '--type',
+            'handoff',
+            '--subject',
+            '继续',
+            '--body=请从当前断点继续完成剩余任务。',
+            '--json'
+          ],
+          15000
+        )
+        if (res.ok) {
+          return { ok: true, via: 'dispatch', message: '已发送继续指令' }
+        }
+      }
+      const sent = await this.sendReply(session, '继续')
+      if (!sent.ok) {
+        return { ok: false, message: sent.message || '发送继续指令失败' }
+      }
+      return { ok: true, via: 'agent_send', message: '已发送继续指令' }
+    },
+
     async readLatestReply(sessionId: string): Promise<{ ok: boolean; text: string; error?: string }> {
       const res = await runOrcaJson(['agent', 'read', '--json', '--id', formatSessionRef(sessionId), '--limit', '100'])
       if (!res.ok) {
@@ -1986,6 +3152,82 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         }
       }
       return { ok: true, text: '暂未读到助手正文回复。' }
+    },
+
+    async listBots(): Promise<BotCatalogRow[]> {
+      const nowMs = Date.now()
+      if (cachedBotCatalog.length === 0 || nowMs - botListFetchedAt >= BOT_LIST_TTL_MS) {
+        const botsRes = await runOrcaJson(['bot', 'list', '--json'], 6000)
+        if (botsRes.ok) {
+          const bots = ((botsRes.result as { bots?: RawBotRow[] } | null)?.bots ?? []) as RawBotRow[]
+          cachedBotNames = bots.map((b) => (b.name || '').trim()).filter(Boolean)
+          cachedBotCatalog = bots
+            .filter((b) => Boolean((b.name || '').trim()))
+            .map((b) => {
+              const raw = b as RawBotRow & { id?: string; agent?: string; paused?: boolean; emoji?: string }
+              return {
+                id: raw.id || `bot:${(raw.name || '').trim()}`,
+                name: (raw.name || '').trim(),
+                ...(raw.emoji ? { emoji: raw.emoji } : {}),
+                ...(raw.agent ? { agent: raw.agent } : {}),
+                ...(raw.paused ? { paused: true } : {})
+              }
+            })
+          botListFetchedAt = nowMs
+        }
+      }
+      return cachedBotCatalog
+    },
+
+    async readSessionTranscript(sessionId: string): Promise<TranscriptMessage[]> {
+      const res = await runOrcaJson(
+        ['agent', 'read', '--json', '--id', formatSessionRef(sessionId), '--limit', '100'],
+        10000
+      )
+      if (!res.ok) return []
+      const entries =
+        ((res.result as { entries?: { kind?: string; role?: string; text?: string }[] } | null)?.entries ?? [])
+      const out: TranscriptMessage[] = []
+      for (const entry of entries) {
+        if (entry.kind !== 'message' || !entry.text?.trim()) continue
+        if (entry.role === 'user' || entry.role === 'assistant') {
+          out.push({ role: entry.role, text: entry.text.trim() })
+        }
+      }
+      return out
+    },
+
+    async renameSessionTitle(
+      session: Pick<LiveSession, 'id' | 'kind' | 'paneKey' | 'botName'>,
+      title: string
+    ): Promise<boolean> {
+      const clean = title.trim()
+      if (!clean || !session.id) return false
+      const bare = bareSessionId(session.id)
+      let ok = false
+      const chatRes = await runOrcaJson(['chat', 'rename', '--session', bare, '--name', clean, '--json'], 8000)
+      if (chatRes.ok) ok = true
+
+      if (session.kind === 'terminal' && session.paneKey) {
+        const termsRes = await runOrcaJson(['terminal', 'list', '--json'], 6000)
+        if (termsRes.ok) {
+          const terms =
+            ((termsRes.result as { terminals?: { handle?: string; tabId?: string; leafId?: string }[] } | null)
+              ?.terminals ?? [])
+          const matched = terms.find((t) => t.tabId && t.leafId && `${t.tabId}:${t.leafId}` === session.paneKey && t.handle)
+          if (matched?.handle) {
+            const termRename = await runOrcaJson(
+              ['terminal', 'rename', '--terminal', matched.handle, '--title', clean, '--json'],
+              8000
+            )
+            if (termRename.ok) ok = true
+          }
+        }
+      }
+      if (ok) {
+        syncCachedSessionTitle(botMetaCache, cachedWorktrees, session.id, clean, session.botName)
+      }
+      return ok
     }
   }
 }

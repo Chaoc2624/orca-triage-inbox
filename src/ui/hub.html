@@ -12,8 +12,14 @@
         <div class="hub-brand">
           <h1 class="hub-title">Orca Board Pro</h1>
           <div class="mode-switch" role="tablist" aria-label="大看板视图">
+            <button class="mode-btn" type="button" data-hub-view="room" role="tab" aria-selected="false">
+              指挥室
+            </button>
             <button class="mode-btn active" type="button" data-hub-view="worklog" role="tab" aria-selected="true">
               按天工作日志
+            </button>
+            <button class="mode-btn" type="button" data-hub-view="summary" role="tab" aria-selected="false">
+              AI 总结报告
             </button>
             <button class="mode-btn" type="button" data-hub-view="todos" role="tab" aria-selected="false">
               待办派单看板
@@ -34,6 +40,27 @@
       </header>
 
       <main class="hub-main">
+        <!-- View 0: Command Room (Modern reskinned Regia: Overview Topology + Project Office Map) -->
+        <section id="hub-room" class="hub-container" hidden>
+          <div class="hub-toolbar">
+            <div class="hub-filters">
+              <div class="mode-switch" id="room-sub-switch" role="group" aria-label="指挥室子视图">
+                <button class="mode-btn active" type="button" data-room-sub="overview">拓扑总览</button>
+                <button class="mode-btn" type="button" data-room-sub="office">项目办公室</button>
+              </div>
+              <div class="mode-switch" id="room-status-filter" role="group" aria-label="状态筛选">
+                <button class="mode-btn active" type="button" data-room-filter="all">全部</button>
+                <button class="mode-btn" type="button" data-room-filter="working">执行中</button>
+                <button class="mode-btn" type="button" data-room-filter="waiting">待拍板</button>
+                <button class="mode-btn" type="button" data-room-filter="idle">空闲</button>
+              </div>
+            </div>
+            <span id="room-meta-summary" class="card-time"></span>
+          </div>
+
+          <div id="hub-room-body" class="day-section"></div>
+        </section>
+
         <!-- View 1: Daily / Weekly Worklog -->
         <section id="hub-worklog" class="hub-container">
           <div id="week-strip" class="week-strip" role="group" aria-label="近 7 天工作概览"></div>
@@ -52,10 +79,50 @@
                 <option value="__all__">全部 Agent</option>
               </select>
             </div>
-            <button id="hub-export-md" class="btn btn-solid-accent" type="button">复制 Markdown 日报</button>
+            <div class="btn-row">
+              <button id="hub-go-summary" class="btn" type="button">生成 AI 总结</button>
+              <button id="hub-export-md" class="btn btn-solid-accent" type="button">复制 Markdown 日报</button>
+            </div>
           </div>
 
           <div id="hub-worklog-body" class="day-section"></div>
+        </section>
+
+        <!-- View 2: AI Worklog Summary (Multi-Range + Interactive Statechart + Output Table) -->
+        <section id="hub-summary" class="hub-container" hidden>
+          <div class="hub-toolbar">
+            <div class="hub-filters">
+              <div class="mode-switch" id="sum-range-switch" role="group" aria-label="总结时间维度">
+                <button class="mode-btn active" type="button" data-sum-range="today">今天</button>
+                <button class="mode-btn" type="button" data-sum-range="24h">近 24 小时</button>
+                <button class="mode-btn" type="button" data-sum-range="yesterday">昨天</button>
+                <button class="mode-btn" type="button" data-sum-range="3d">近 3 天</button>
+                <button class="mode-btn" type="button" data-sum-range="7d">近 7 天</button>
+              </div>
+              <input
+                id="sum-date-picker"
+                class="select-input"
+                style="flex:none;width:136px;"
+                type="date"
+                aria-label="选择指定日期"
+                title="选择指定某一天"
+              />
+              <select id="sum-project-filter" class="select-input" style="flex:none;width:145px;" aria-label="按项目筛选总结">
+                <option value="__all__">全部项目</option>
+              </select>
+            </div>
+            <div class="btn-row">
+              <select id="sum-agent-select" class="select-input" style="flex:none;width:116px;height:28px;" aria-label="深度总结 Agent">
+                <option value="antigravity">Antigravity</option>
+                <option value="codex">Codex</option>
+                <option value="claude">Claude</option>
+              </select>
+              <button id="sum-ai-launch-btn" class="btn" type="button" title="派本机 Agent 深度复盘并生成长文总结">派 Agent 深度总结</button>
+              <button id="sum-copy-md-btn" class="btn btn-solid-accent" type="button">复制表格 + 状态图</button>
+            </div>
+          </div>
+
+          <div id="hub-summary-body" class="day-section"></div>
         </section>
 
         <!-- View 2: 4-Column Todo & Agent Dispatch Kanban -->

@@ -285,8 +285,8 @@ describe('triage inbox invariants & Phase 1 replay samples', () => {
 
     const rawSessions: LiveSession[] = [
       // Ordered with old topic chat at index 0 (exactly what broke original resolveBotHome!)
-      session({ id: oldTopicId, workspace: '增长助手', repo: '', title: '增长助手', paneKey: 'p-old', updatedAt: t0 - 48 * 3600_000 }),
-      session({ id: homeId, workspace: '增长助手', repo: '', title: '增长助手', paneKey: 'p-home', updatedAt: t0 }),
+      session({ id: oldTopicId, workspace: 'Growth Bot', repo: '', title: 'Growth Bot', paneKey: 'p-old', updatedAt: t0 - 48 * 3600_000 }),
+      session({ id: homeId, workspace: 'Growth Bot', repo: '', title: 'Growth Bot', paneKey: 'p-home', updatedAt: t0 }),
       session({
         id: childWtWorkerId,
         workspace: 'triage-inbox-refactor',
@@ -301,9 +301,9 @@ describe('triage inbox invariants & Phase 1 replay samples', () => {
     const worktrees = [
       {
         repo: 'Bots',
-        bot: '增长助手',
+        bot: 'Growth Bot',
         botHome: true,
-        displayName: '增长助手',
+        displayName: 'Growth Bot',
         agents: [
           { orcaSessionId: oldTopicId, paneKey: 'p-old', state: 'done', activity: { title: '1209｜优化｜没有什么花哨的SEO技巧' } },
           { orcaSessionId: homeId, paneKey: 'p-home', state: 'done', activity: { title: 'Home' } }
@@ -312,7 +312,7 @@ describe('triage inbox invariants & Phase 1 replay samples', () => {
       {
         // S5: Child worktree created by Bot (botHome === false, real repo)
         repo: 'orca-triage-inbox',
-        bot: '增长助手',
+        bot: 'Growth Bot',
         botHome: false,
         displayName: 'triage-inbox-refactor',
         agents: [
@@ -320,7 +320,7 @@ describe('triage inbox invariants & Phase 1 replay samples', () => {
             orcaSessionId: childWtWorkerId,
             paneKey: 'p-worker',
             state: 'working',
-            prompt: '──── From: BOT:增长助手 (bot:增长助手) (handoff) ──── 执行重构',
+            prompt: '──── From: BOT:Growth Bot (bot:Growth Bot) (handoff) ──── 执行重构',
             activity: { title: 'Phase 2 重构任务' }
           }
         ]
@@ -347,15 +347,15 @@ describe('triage inbox invariants & Phase 1 replay samples', () => {
     // S5: Child worktree worker is NOT mislabeled as a Bot Chat!
     assert.equal(worker.isBotChat, undefined)
     assert.equal(worker.botName, undefined)
-    assert.equal(worker.ownerBotName, '增长助手')
+    assert.equal(worker.ownerBotName, 'Growth Bot')
 
     // Ambiguous multi-chat Bot with NO Home title and NO botMetaCache MUST NOT fall back to list[0]!
     const ambiguousWorktrees = [
       {
         repo: 'Bots',
-        bot: '增长助手',
+        bot: 'Growth Bot',
         botHome: true,
-        displayName: '增长助手',
+        displayName: 'Growth Bot',
         agents: [
           { orcaSessionId: oldTopicId, paneKey: 'p-old', state: 'done', activity: { title: '旧专题 A' } },
           { orcaSessionId: homeId, paneKey: 'p-home', state: 'done', activity: { title: '旧专题 B' } }
@@ -369,7 +369,7 @@ describe('triage inbox invariants & Phase 1 replay samples', () => {
 
     // Providing authoritative botMetaCache resolves the exact homeChatId!
     const botMeta = new Map<string, BotChatsMeta>([
-      ['增长助手', { homeChatId: homeId, titlesById: new Map([[oldTopicId, '旧专题 A']]), fetchedAt: t0 }]
+      ['Growth Bot', { homeChatId: homeId, titlesById: new Map([[oldTopicId, '旧专题 A']]), fetchedAt: t0 }]
     ])
     const resolvedByMeta = applyWorktreeHierarchy(rawSessions, ambiguousWorktrees, [], t0, [], [], new Map(), botMeta)
     assert.equal(resolvedByMeta.find((s) => s.id === homeId)!.activeChildCount, 1)

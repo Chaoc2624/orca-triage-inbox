@@ -1,27 +1,43 @@
 import { assert, describe, test } from 'orca/testing'
 import type { LiveSession, NeedsYouItem } from './protocol'
 import {
+  INTERRUPTION_RECENCY_WINDOW_MS,
+  OPEN_DISPATCH_INTERRUPTION_WINDOW_MS,
   applyWorktreeHierarchy,
+  detectSessionInterruption,
   extractSessionIdFromPaneKey,
+  extractStructuredFromAskText,
   findChatElementInTree,
   findChatElementsInTree,
   formatSessionRef,
+  isNeedsYouStatus,
+  isWorkerDispatchClosed,
   parseDelegatedLaunchPrompt,
   parseInterAgentPrompt,
   parseNeedsYouItem,
+  parsePendingQuestionPayload,
+  parseTaskStepsPayload,
   shouldFallbackToNextClickCandidate,
-  shouldRetryClickWithRestoreWindow
+  shouldHideStaleCompletedSteps,
+  shouldHideStaleTaskSteps,
+  shouldRetryClickWithRestoreWindow,
+  syncCachedSessionTitle
 } from './orcaCli'
 import {
+  COMPACT_AFTER_MS,
+  archiveCard,
   buildCards,
   cleanPromptPreview,
   compactReply,
   emptyStore,
   markCardDone,
   markCardWorking,
+  normalizeStore,
   parseHiddenWorkspaces,
   reconcileSessions,
-  reopenCardToReview
+  snoozeCard,
+  reopenCardToReview,
+  unarchiveCard
 } from './state'
 
 function session(overrides: Partial<LiveSession> = {}): LiveSession {
@@ -1621,7 +1637,7 @@ describe('review state machine', () => {
         number: 143,
         title: '审查看板发布确认',
         status: 'needs_you',
-        owner: { botId: 'bot-1', name: '工程助手' },
+        owner: { botId: 'bot-1', name: 'Release Bot' },
         chat: { id: 'chat:orca_session_id:0fbae90d-3b51-4832-b0ab-4373de173e30', title: '1211｜优化｜继续' },
         version: 4,
         updatedAt: 2000
@@ -1658,7 +1674,7 @@ describe('review state machine', () => {
 
     assert.ok(parsedFromEvents)
     assert.equal(parsedFromEvents!.id, 'item:143')
-    assert.equal(parsedFromEvents!.botName, '工程助手')
+    assert.equal(parsedFromEvents!.botName, 'Release Bot')
     assert.equal(parsedFromEvents!.chatId, '0fbae90d-3b51-4832-b0ab-4373de173e30')
     assert.equal(parsedFromEvents!.context, '全部单测与校验均已通过，请拍板是否立即发布。')
     assert.equal(parsedFromEvents!.questions.length, 1)
@@ -1673,10 +1689,10 @@ describe('review state machine', () => {
   test('buildCards pins Needs you items above regular review cards and deduplicates matching review chat.id', () => {
     const botChat = session({
       id: 'chat:orca_session_id:0fbae90d-3b51-4832-b0ab-4373de173e30',
-      workspace: '工程助手',
+      workspace: 'Release Bot',
       repo: 'Bots',
       isBotChat: true,
-      botName: '工程助手',
+      botName: 'Release Bot',
       title: '1211｜优化｜继续',
       rawState: 'done',
       lastAssistantMessage: '等待你确认发布策略。',
@@ -1703,7 +1719,7 @@ describe('review state machine', () => {
       number: 145,
       uid: 'uid-145',
       title: '审查看板 v0.4.0 发布确认',
-      botName: '工程助手',
+      botName: 'Release Bot',
       chatId: '0fbae90d-3b51-4832-b0ab-4373de173e30',
       chatTitle: '1211｜优化｜继续',
       context: '请拍板发布方案',
@@ -1740,10 +1756,10 @@ describe('review state machine', () => {
   test('applyWorktreeHierarchy and buildCards populate bidirectional parentSessionId and childSessionIds for navigation', () => {
     const parent = session({
       id: 'coord-1',
-      workspace: '工程助手',
+      workspace: 'Release Bot',
       repo: 'Bots',
       isBotChat: true,
-      botName: '工程助手',
+      botName: 'Release Bot',
       paneKey: 'structured-agent-session-coord-1:conv-1',
       title: '1211｜优化｜继续',
       rawState: 'done',
@@ -1764,7 +1780,7 @@ describe('review state machine', () => {
       [
         {
           repo: 'Bots',
-          bot: '工程助手',
+          bot: 'Release Bot',
           botHome: true,
           agents: [{ orcaSessionId: 'coord-1', paneKey: 'structured-agent-session-coord-1:conv-1', state: 'done' }]
         },
@@ -1789,7 +1805,7 @@ describe('review state machine', () => {
     const enrichedChild = enriched.find((s) => s.id === 'worker-1')!
     assert.deepEqual(enrichedParent.activeChildSessionIds, ['worker-1'])
     assert.equal(enrichedChild.parentSessionId, 'coord-1')
-    assert.equal(enrichedChild.parentSessionTitle, '工程助手')
+    assert.equal(enrichedChild.parentSessionTitle, 'Release Bot')
 
     const rec = reconcileSessions(emptyStore(), enriched, { now: 7000, seedExistingDoneOnFirstRun: false })
     const built = buildCards(rec.store, enriched, [])
@@ -1797,16 +1813,16 @@ describe('review state machine', () => {
     const childCard = built.cards.find((c) => c.id === 'worker-1')!
     assert.deepEqual(parentCard.childSessionIds, ['worker-1'])
     assert.equal(childCard.parentSessionId, 'coord-1')
-    assert.equal(childCard.parentSessionTitle, '工程助手')
+    assert.equal(childCard.parentSessionTitle, 'Release Bot')
   })
 
   test('working bucket locks workingSinceAt and groups children directly below parent without flipping on updatedAt ticks', () => {
     const parent = session({
       id: 'coord-top',
-      workspace: '工程助手',
+      workspace: 'Release Bot',
       repo: 'Bots',
       isBotChat: true,
-      botName: '工程助手',
+      botName: 'Release Bot',
       title: '上游母对话',
       rawState: 'done',
       activeChildCount: 1,
@@ -1820,7 +1836,7 @@ describe('review state machine', () => {
       title: '隔离研发子任务',
       rawState: 'working',
       parentSessionId: 'coord-top',
-      parentSessionTitle: '工程助手',
+      parentSessionTitle: 'Release Bot',
       updatedAt: 2000
     })
 
@@ -1858,5 +1874,1074 @@ describe('review state machine', () => {
       b3.cards.filter((c) => c.bucket === 'working').map((c) => c.id),
       ['coord-top', 'worker-sub']
     )
+  })
+
+  test('parseNeedsYouItem strictly rejects non-needs-you live status and transitioned showEvents (Item #145 repro)', () => {
+    assert.equal(isNeedsYouStatus('needs_you'), true)
+    assert.equal(isNeedsYouStatus('needs-you'), true)
+    assert.equal(isNeedsYouStatus('in_progress'), false)
+    assert.equal(isNeedsYouStatus('done'), false)
+    assert.equal(isNeedsYouStatus('canceled'), false)
+    assert.equal(isNeedsYouStatus('waiting'), false)
+
+    // 1. Direct non-needs_you status on raw item must return null immediately.
+    for (const status of ['in_progress', 'in-progress', 'done', 'canceled', 'waiting']) {
+      const res = parseNeedsYouItem({
+        uid: 'uid-145',
+        number: 145,
+        title: 'acme-board 集成爆款选题工作台',
+        status,
+        owner: { botId: 'bot-1', name: 'Release Bot' },
+        version: 8,
+        updatedAt: 5000
+      })
+      assert.equal(res, null, `status=${status} must be rejected`)
+    }
+
+    // 2. Even if raw.status is omitted/stale, a newer status transition out of needs_you in showEvents must reject it.
+    const transitioned = parseNeedsYouItem(
+      {
+        uid: 'uid-145',
+        number: 145,
+        title: 'acme-board 集成爆款选题工作台',
+        owner: { botId: 'bot-1', name: 'Release Bot' },
+        version: 8,
+        updatedAt: 5000
+      },
+      [
+        {
+          id: 'e1306',
+          kind: 'commented',
+          actor: { kind: 'bot', botId: 'bot-1' },
+          data: {
+            ask: {
+              context: '调研完成',
+              questions: [{ prompt: '选哪个方案？', options: [{ label: '方案 A' }], recommended: 0 }]
+            }
+          },
+          at: 3000
+        },
+        { id: 'e1307', kind: 'status', actor: { kind: 'bot' }, data: { from: 'in_progress', to: 'needs_you' }, at: 3000 },
+        { id: 'e1308', kind: 'commented', actor: { kind: 'bot' }, data: { text: 'You said in chat: 2, 1, 1' }, at: 4000 },
+        { id: 'e1309', kind: 'status', actor: { kind: 'bot' }, data: { from: 'needs_you', to: 'in_progress' }, at: 4000 }
+      ]
+    )
+    assert.equal(transitioned, null)
+  })
+
+  test('parseNeedsYouItem extracts real ev.data.ask.{context, questions} with preserved newlines and falls back to plain multi-line ask text', () => {
+    const contextMd = [
+      '已完成 `topic-analyzer` 源码调研（[调研报告](/Users/demo/Library/Application%20Support/orca/report.md)）。',
+      '',
+      '核心事实：',
+      '1. `acme-board` 线上已统一为 TanStack Start + `better-sqlite3`。',
+      '2. 现有 `LlmRouter` 原生支持 `jsonMode` 容灾。'
+    ].join('\n')
+
+    const parsedAsk = parseNeedsYouItem(
+      {
+        uid: 'uid-145',
+        number: 145,
+        title: 'acme-board 集成爆款选题工作台',
+        status: 'needs_you',
+        owner: { botId: 'bot-1', name: 'Release Bot' },
+        chat: { id: 'a9ee14ec-37e6-439c-9bac-27e8b40f1642', title: '1211｜探索' },
+        // Simulate Orca list returning flattened raw string in `question`
+        question: '已完成调研 1. Monid API Key 怎么选？ - 方案 A - 方案 B',
+        version: 6,
+        updatedAt: 3000
+      },
+      [
+        {
+          id: 'e1306',
+          kind: 'commented',
+          actor: { kind: 'bot', botId: 'bot-1' },
+          data: {
+            text: `${contextMd}\n\n1. Monid API Key 怎么选？\n   - 服务端托管 (recommended)\n   - 浏览器端转发`,
+            ask: {
+              context: contextMd,
+              questions: [
+                {
+                  prompt: 'Monid API Key 托管方式怎么选？',
+                  options: [{ label: '服务端 .env 托管 Key' }, { label: '仅浏览器端输入 Key 转发' }],
+                  recommended: 0
+                },
+                {
+                  prompt: '/topics 页面视觉风格选哪套？',
+                  options: [{ label: '沿用 Raycast 暗场视觉体系' }, { label: '单独保留浅色暖纸风格' }],
+                  recommended: 0
+                },
+                {
+                  prompt: '底部一键转生产按钮怎么定？',
+                  options: [{ label: '按「这次要出」配额生成初稿' }, { label: '固定 4 按钮' }],
+                  recommended: 0
+                }
+              ]
+            }
+          },
+          at: 3000
+        },
+        { id: 'e1307', kind: 'status', actor: { kind: 'bot' }, data: { from: 'in_progress', to: 'needs_you' }, at: 3000 }
+      ]
+    )
+
+    assert.ok(parsedAsk)
+    assert.equal(parsedAsk!.context, contextMd)
+    assert.ok(parsedAsk!.context!.includes('\n\n核心事实：\n1.'))
+    assert.equal(parsedAsk!.questions.length, 3)
+    assert.equal(parsedAsk!.questions[0].prompt, 'Monid API Key 托管方式怎么选？')
+    assert.equal(parsedAsk!.questions[0].recommended, 0)
+    assert.equal(parsedAsk!.questions[1].options.length, 2)
+    assert.equal(parsedAsk!.questions[2].options[0].label, '按「这次要出」配额生成初稿')
+
+    // Fallback: plain multi-line text without `ask` object still separates context facts from numbered option questions.
+    const plainText = [
+      contextMd,
+      '',
+      '1. Monid API Key 怎么选？',
+      '   - 服务端 .env 托管 (recommended)',
+      '   - 仅浏览器端转发',
+      '',
+      '2. 视觉风格选哪套？',
+      '   - 暗场体系',
+      '   - 暖纸风格 (recommended)'
+    ].join('\n')
+    const split = extractStructuredFromAskText(plainText)
+    assert.ok(split)
+    assert.equal(split!.context, contextMd)
+    assert.equal(split!.questions.length, 2)
+    assert.equal(split!.questions[0].recommended, 0)
+    assert.equal(split!.questions[0].options[0].label, '服务端 .env 托管')
+    assert.equal(split!.questions[1].recommended, 1)
+    assert.equal(split!.questions[1].options[1].label, '暖纸风格')
+  })
+
+  test('parsePendingQuestionPayload extracts unresolved ask_question prompts/options and buildCards forwards them without undefined keys', () => {
+    const multiPayload = JSON.stringify({
+      body: {
+        questions: [
+          {
+            id: 'q1',
+            question: '后台 AI 自动改标题默认走哪种模型通道？',
+            multiSelect: false,
+            options: [
+              { id: 'o1', label: '(Recommended) 本机轻量 CLI 优先（claude haiku / codex）', description: '零 API Key' },
+              { id: 'o2', label: '自定义 OpenAI 兼容 API' }
+            ]
+          },
+          {
+            id: 'q2',
+            question: '旧的标题前缀插件要顺手禁用吗？',
+            multiSelect: true,
+            options: [
+              { id: 'o3', label: '顺手禁用旧插件（推荐）' },
+              { id: 'o4', label: '暂时保留' }
+            ]
+          }
+        ]
+      }
+    })
+
+    const parsed = parsePendingQuestionPayload(multiPayload)
+    assert.equal(parsed.length, 2)
+    assert.equal(parsed[0].prompt, '后台 AI 自动改标题默认走哪种模型通道？')
+    assert.equal(parsed[0].recommended, 0)
+    assert.equal(parsed[0].options[0].label, '本机轻量 CLI 优先（claude haiku / codex）')
+    assert.equal(parsed[0].options[0].detail, '零 API Key')
+    assert.equal(parsed[0].options[1].label, '自定义 OpenAI 兼容 API')
+    assert.equal(parsed[1].multi, true)
+    assert.equal(parsed[1].recommended, 0)
+
+    // Resolved payload returns empty list
+    const resolvedPayload = JSON.stringify({
+      body: {
+        resolution: { state: 'resolved' },
+        questions: [{ question: '已完成？', options: [{ label: '是' }] }]
+      }
+    })
+    assert.deepEqual(parsePendingQuestionPayload(resolvedPayload), [])
+
+    // Single-question fallback payload
+    const singlePayload = { body: { question: '是否继续部署？', options: ['继续', '取消'] } }
+    const singleParsed = parsePendingQuestionPayload(singlePayload)
+    assert.equal(singleParsed.length, 1)
+    assert.equal(singleParsed[0].prompt, '是否继续部署？')
+    assert.equal(singleParsed[0].options.length, 2)
+
+    // buildCards forwards pendingQuestions cleanly for waiting sessions with zero undefined keys
+    const waitingSession = session({
+      id: 'ask-q-1',
+      rawState: 'waiting',
+      updatedAt: 9000,
+      lastAssistantMessage: '动手前请拍板下面两个小偏好。',
+      pendingQuestions: parsed
+    })
+    const rec = reconcileSessions(emptyStore(), [waitingSession], { now: 9000, seedExistingDoneOnFirstRun: false })
+    const { cards } = buildCards(rec.store, [waitingSession], [])
+    assert.equal(cards.length, 1)
+    assert.equal(cards[0].needsDecision, true)
+    assert.equal(cards[0].pendingQuestions?.length, 2)
+    const serialized = JSON.stringify(cards[0])
+    assert.ok(serialized.includes('后台 AI 自动改标题默认走哪种模型通道？'))
+    for (const [k, v] of Object.entries(cards[0])) {
+      assert.notEqual(v, undefined, `card.${k} should not be explicit undefined`)
+    }
+  })
+
+  test('human-taken-over subordinate worker stays visible in done after markCardDone while untouched worker stays hidden', () => {
+    const t0 = 1_797_000_000_000
+    const takenOverWorker = session({
+      id: '3f0cb9d5-2348-45b7-a7e2-aa055f0f6e3a',
+      workspace: 'triage-v040-needs-you-icon',
+      title: '1211｜修复｜应该都变成一个在这个插件窗口底部',
+      rawState: 'working',
+      prompt: '把这个按钮改成在插件窗口底部统一显示',
+      isSupervisedWorker: true,
+      hasLiveParent: true,
+      stateStartedAt: t0 + 1_000,
+      updatedAt: t0 + 1_000
+    })
+    const pureBgWorker = session({
+      id: 'pure-bg-worker',
+      workspace: 'sub-worker-bg',
+      title: '后台自动化子任务',
+      rawState: 'done',
+      prompt: 'You are working inside Orca, a multi-agent IDE. Your task ID is: task_bg_1',
+      isDispatchedWorkerPrompt: true,
+      isSupervisedWorker: true,
+      hasLiveParent: true,
+      updatedAt: t0 + 1_000
+    })
+
+    // 1. Human directly prompts takenOverWorker while running -> lastHumanPromptAt is captured.
+    const r1 = reconcileSessions(emptyStore(), [takenOverWorker, pureBgWorker], {
+      now: t0 + 2_000,
+      seedExistingDoneOnFirstRun: true
+    })
+    assert.ok(r1.store.records[takenOverWorker.id]?.lastHumanPromptAt)
+    assert.equal(r1.store.records[pureBgWorker.id]?.lastHumanPromptAt, null)
+
+    // 2. takenOverWorker finishes turn -> enters review; user clicks Done (`markCardDone`) -> pendingHumanTurn becomes false, lastHumanPromptAt preserved.
+    const finishedTakenOver = {
+      ...takenOverWorker,
+      rawState: 'done' as const,
+      lastAssistantMessage: '已改成统一底部显示并验收通过。',
+      updatedAt: t0 + 5_000
+    }
+    const r2 = reconcileSessions(r1.store, [finishedTakenOver, pureBgWorker], {
+      now: t0 + 6_000,
+      seedExistingDoneOnFirstRun: true
+    })
+    assert.equal(r2.store.records[takenOverWorker.id].bucket, 'review')
+
+    const afterDone = markCardDone(r2.store, finishedTakenOver, t0 + 10_000)
+    assert.equal(afterDone.records[takenOverWorker.id].bucket, 'done')
+    assert.equal(afterDone.records[takenOverWorker.id].pendingHumanTurn, false)
+    assert.ok((afterDone.records[takenOverWorker.id].lastHumanPromptAt ?? 0) > 0)
+
+    // 3. Subsequent poll keeps takenOverWorker visible in `done` while pureBgWorker remains hidden.
+    const r3 = reconcileSessions(afterDone, [finishedTakenOver, pureBgWorker], {
+      now: t0 + 20_000,
+      seedExistingDoneOnFirstRun: true
+    })
+    const built = buildCards(r3.store, [finishedTakenOver, pureBgWorker], [])
+    assert.equal(built.counts.done, 1)
+    assert.ok(built.cards.some((c) => c.id === takenOverWorker.id && c.bucket === 'done'))
+    assert.equal(built.cards.some((c) => c.id === pureBgWorker.id), false)
+  })
+
+  test('archiveCard & unarchiveCard move done cards out/in cleanly, preserve across compaction/idle polls, and auto-clear on genuine new activity', () => {
+    const t0 = 1_797_000_000_000
+    const s1 = session({ id: 'arch-1', title: '临时调试对话', updatedAt: t0, lastAssistantMessage: '第一轮答复' })
+    const s2 = session({ id: 'arch-2', title: '保留的已完成对话', updatedAt: t0 + 500, lastAssistantMessage: '另一条答复' })
+
+    let store = markCardDone(emptyStore(), s1, t0 + 1_000)
+    store = markCardDone(store, s2, t0 + 1_500)
+
+    // Archive s1 -> removed from `cards` and `counts.done`, present in `archivedCards`.
+    const archivedStore = archiveCard(store, s1.id, t0 + 2_000)
+    assert.equal(archivedStore.records[s1.id].archivedAt, t0 + 2_000)
+    const builtArchived = buildCards(archivedStore, [s1, s2], [])
+    assert.equal(builtArchived.counts.done, 1)
+    assert.deepEqual(builtArchived.cards.map((c) => c.id), [s2.id])
+    assert.deepEqual(builtArchived.archivedCards.map((c) => c.id), [s1.id])
+    assert.equal(builtArchived.archivedCards[0].archivedAt, t0 + 2_000)
+
+    // Serialization round-trip + idle poll keeps `archivedAt` intact with dirty === false (zero idle disk writes).
+    const roundTripped = normalizeStore(JSON.parse(JSON.stringify(archivedStore)))
+    assert.equal(roundTripped.records[s1.id].archivedAt, t0 + 2_000)
+    const idlePoll = reconcileSessions(roundTripped, [s1, s2], {
+      now: t0 + 120_000,
+      seedExistingDoneOnFirstRun: true
+    })
+    assert.equal(idlePoll.dirty, false)
+    assert.equal(idlePoll.store.records[s1.id].archivedAt, t0 + 2_000)
+
+    // >7d offline compaction preserves `archivedAt` so archived records do not unexpectedly reappear.
+    const compacted = reconcileSessions(roundTripped, [], {
+      now: t0 + COMPACT_AFTER_MS + 86_400_000,
+      seedExistingDoneOnFirstRun: true
+    })
+    assert.equal(compacted.store.records[s1.id].compacted, true)
+    assert.equal(compacted.store.records[s1.id].archivedAt, t0 + 2_000)
+
+    // Unarchive restores s1 back into `cards` and `counts.done`.
+    const restoredStore = unarchiveCard(archivedStore, s1.id, t0 + 3_000)
+    assert.equal(restoredStore.records[s1.id].archivedAt, null)
+    const builtRestored = buildCards(restoredStore, [s1, s2], [])
+    assert.equal(builtRestored.counts.done, 2)
+    assert.equal(builtRestored.archivedCards.length, 0)
+
+    // Transient working flicker with unchanged prompt & reply preserves `archivedAt` when converging back to done.
+    const flickerWorking = reconcileSessions(
+      archivedStore,
+      [{ ...s1, rawState: 'working', updatedAt: t0 + 5_000 }, s2],
+      { now: t0 + 5_000, seedExistingDoneOnFirstRun: true }
+    )
+    assert.equal(flickerWorking.store.records[s1.id].bucket, 'working')
+    const flickerBack = reconcileSessions(
+      flickerWorking.store,
+      [{ ...s1, rawState: 'done', updatedAt: t0 + 8_000 }, s2],
+      { now: t0 + 8_000, seedExistingDoneOnFirstRun: true }
+    )
+    assert.equal(flickerBack.store.records[s1.id].bucket, 'done')
+    assert.equal(flickerBack.store.records[s1.id].archivedAt, t0 + 2_000)
+
+    // Genuine new human message clears `archivedAt` immediately on entering `working`.
+    const newHumanTurn = reconcileSessions(
+      archivedStore,
+      [{ ...s1, rawState: 'working', prompt: '我又想到一个新需求要继续做', stateStartedAt: t0 + 10_000, updatedAt: t0 + 10_000 }, s2],
+      { now: t0 + 10_000, seedExistingDoneOnFirstRun: true }
+    )
+    assert.equal(newHumanTurn.store.records[s1.id].bucket, 'working')
+    assert.equal(newHumanTurn.store.records[s1.id].archivedAt, null)
+
+    // Genuine new assistant reply directly on an archived done session clears `archivedAt` and wakes to `review`.
+    const newReply = reconcileSessions(
+      archivedStore,
+      [{ ...s1, rawState: 'done', lastAssistantMessage: '已按新要求补充了归档恢复方案。', updatedAt: t0 + 20_000 }, s2],
+      { now: t0 + 20_000, seedExistingDoneOnFirstRun: true }
+    )
+    assert.equal(newReply.store.records[s1.id].bucket, 'review')
+    assert.equal(newReply.store.records[s1.id].archivedAt, null)
+  })
+
+  test('syncCachedSessionTitle updates botMetaCache and cachedWorktrees in place so hierarchy never reverts to old title', () => {
+    const sid = 'd9da38f1-65dd-4aee-8519-98f4e7fd9ca0'
+    const botMetaCache = new Map([
+      [
+        'Release Bot',
+        {
+          homeChatId: 'home-1',
+          titlesById: new Map([[sid, '1211｜探索｜旧标题']]),
+          fetchedAt: 1_000
+        }
+      ]
+    ])
+    const worktrees = [
+      {
+        repo: 'Bots',
+        bot: 'Release Bot',
+        botHome: true,
+        displayName: 'Release Bot',
+        agents: [
+          {
+            orcaSessionId: sid,
+            paneKey: `structured-agent-session-${sid}:pane`,
+            state: 'done',
+            activity: { title: '1211｜探索｜旧标题' }
+          }
+        ]
+      }
+    ]
+    const nextTitle = '收口迁移改动并升级 Shiponce SDK'
+    syncCachedSessionTitle(botMetaCache, worktrees, sid, nextTitle, 'Release Bot')
+
+    assert.equal(botMetaCache.get('Release Bot')?.titlesById.get(sid), nextTitle)
+    assert.equal(worktrees[0].agents[0].activity?.title, nextTitle)
+
+    const enriched = applyWorktreeHierarchy(
+      [
+        session({
+          id: sid,
+          workspace: 'Release Bot',
+          repo: 'Bots',
+          paneKey: `structured-agent-session-${sid}:pane`,
+          title: '旧列表标题',
+          isBotChat: true,
+          botName: 'Release Bot'
+        })
+      ],
+      worktrees,
+      [],
+      2_000,
+      [],
+      [],
+      new Map(),
+      botMetaCache
+    )
+    assert.equal(enriched[0].title, nextTitle)
+  })
+
+  test('parseTaskStepsPayload supports update_steps, TodoWrite, update_plan and rejects invalid/unrelated payloads', () => {
+    const agyRaw = JSON.stringify({
+      body: {
+        kind: 'tool-call',
+        name: 'update_steps',
+        input: {
+          steps: [
+            { title: '调研代码结构', status: 'done' },
+            { title: '实现步骤清单 UI', status: 'in_progress' },
+            { title: '跳过旧迁移', status: 'cancelled' },
+            { title: '真机截图验收', status: 'pending' },
+            { title: '失败重试项', status: 'error' },
+            { title: '   ', status: 'pending' }
+          ]
+        }
+      }
+    })
+    assert.deepEqual(parseTaskStepsPayload(agyRaw), [
+      { title: '调研代码结构', status: 'done' },
+      { title: '实现步骤清单 UI', status: 'in_progress' },
+      { title: '跳过旧迁移', status: 'skipped' },
+      { title: '真机截图验收', status: 'pending' },
+      { title: '失败重试项', status: 'failed' }
+    ])
+
+    const claudePayload = {
+      body: {
+        name: 'TodoWrite',
+        input: {
+          todos: [
+            { content: 'Read schema', status: 'completed' },
+            { content: 'Write SQL query', status: 'in_progress' },
+            { title: 'Run tests', status: 'pending' }
+          ]
+        }
+      }
+    }
+    assert.deepEqual(parseTaskStepsPayload(claudePayload), [
+      { title: 'Read schema', status: 'done' },
+      { title: 'Write SQL query', status: 'in_progress' },
+      { title: 'Run tests', status: 'pending' }
+    ])
+
+    const codexPayload = {
+      name: 'update_plan',
+      input: {
+        plan: [
+          { step: 'Inspect protocol', status: 'completed' },
+          { step: 'Add panel styles', status: 'in-progress' }
+        ]
+      }
+    }
+    assert.deepEqual(parseTaskStepsPayload(codexPayload), [
+      { title: 'Inspect protocol', status: 'done' },
+      { title: 'Add panel styles', status: 'in_progress' }
+    ])
+
+    assert.deepEqual(parseTaskStepsPayload('not-valid-json{'), [])
+    assert.deepEqual(parseTaskStepsPayload(null), [])
+    assert.deepEqual(parseTaskStepsPayload({ body: { name: 'read_file', input: { steps: [{ title: 'x', status: 'done' }] } } }), [])
+    assert.deepEqual(parseTaskStepsPayload({ body: { name: 'update_steps', input: { steps: [] } } }), [])
+  })
+
+  test('shouldHideStaleTaskSteps & shouldHideStaleCompletedSteps filter older-turn checklists without hurting active turns (Item 165)', () => {
+    const allDone = [
+      { title: '安装 FilterRule 服务', status: 'done' as const },
+      { title: '更新 VPS 设备知识库', status: 'skipped' as const }
+    ]
+    const inFlight = [
+      { title: '启动探针与样本抓取', status: 'in_progress' as const },
+      { title: '汇总阶段一结论', status: 'pending' as const }
+    ]
+
+    // 1. Previous-turn 100%-settled checklist (e.g. Ops Bot 主聊天 FilterRule 4/4) is ALWAYS hidden once a newer turn exists,
+    //    even when rawState is 'done' (waiting on child worker) and derivedTurnItemId is null.
+    assert.equal(shouldHideStaleCompletedSteps(allDone, 'working', 'turn-1', 'turn-2'), true)
+    assert.equal(shouldHideStaleCompletedSteps(allDone, 'done', 'turn-1', null, 'turn-2'), true)
+    assert.equal(shouldHideStaleCompletedSteps(allDone, 'waiting', 'turn-1', null, 'turn-2'), true)
+
+    // 2. Current-turn checklist (matching derivedTurnItemId or latestTurnItemId) is preserved.
+    assert.equal(shouldHideStaleCompletedSteps(allDone, 'working', 'turn-2', 'turn-2'), false)
+    assert.equal(shouldHideStaleCompletedSteps(allDone, 'done', 'turn-2', null, 'turn-2'), false)
+    assert.equal(
+      shouldHideStaleTaskSteps({
+        steps: inFlight,
+        stepTurnItemId: 'turn-2',
+        derivedTurnItemId: 'turn-2',
+        latestTurnItemId: 'turn-2',
+        stepPos: { sequence: 70, ordinal: 30, rowId: 100 },
+        latestTurnPos: { sequence: 3, ordinal: 2, rowId: 50 },
+        latestUserPromptPos: { sequence: 2, ordinal: 1, rowId: 49 }
+      }),
+      false
+    )
+
+    // 3. Multi-turn home chat where an older unfinished checklist was followed by a brand-new real human prompt -> hidden.
+    assert.equal(
+      shouldHideStaleTaskSteps({
+        steps: inFlight,
+        stepTurnItemId: 'turn-1',
+        derivedTurnItemId: null,
+        latestTurnItemId: 'turn-2',
+        stepPos: { sequence: 434, ordinal: 100, rowId: 500 },
+        latestTurnPos: { sequence: 612, ordinal: 150, rowId: 700 },
+        latestUserPromptPos: { sequence: 611, ordinal: 149, rowId: 699 }
+      }),
+      true
+    )
+
+    // 4. Even before the new `kind='turn'` row is materialized, a newer real user prompt hides the previous turn's steps immediately.
+    assert.equal(
+      shouldHideStaleTaskSteps({
+        steps: allDone,
+        stepTurnItemId: 'turn-1',
+        derivedTurnItemId: null,
+        latestTurnItemId: 'turn-1',
+        stepPos: { sequence: 2436, ordinal: 866, rowId: 84913 },
+        latestTurnPos: { sequence: 2400, ordinal: 850, rowId: 84800 },
+        latestUserPromptPos: { sequence: 2986, ordinal: 1023, rowId: 96795 }
+      }),
+      true
+    )
+
+    // 5. Active coordinator subtask woken up by a child worker's Agent Mail (new turn created, NO newer human prompt) keeps its in-flight checklist.
+    assert.equal(
+      shouldHideStaleTaskSteps({
+        steps: inFlight,
+        stepTurnItemId: 'turn-1',
+        derivedTurnItemId: null,
+        latestTurnItemId: 'turn-2',
+        stepPos: { sequence: 70, ordinal: 30, rowId: 96904 },
+        latestTurnPos: { sequence: 125, ordinal: 52, rowId: 97000 },
+        latestUserPromptPos: null
+      }),
+      false
+    )
+
+    // 6. Fallback when turn_item_id is absent: compare sequence/ordinal/rowId against latest turn.
+    assert.equal(
+      shouldHideStaleTaskSteps({
+        steps: allDone,
+        stepTurnItemId: null,
+        derivedTurnItemId: null,
+        latestTurnItemId: 'turn-2',
+        stepPos: { sequence: 100, ordinal: 20, rowId: 300 },
+        latestTurnPos: { sequence: 200, ordinal: 40, rowId: 400 },
+        latestUserPromptPos: null
+      }),
+      true
+    )
+    assert.equal(
+      shouldHideStaleTaskSteps({
+        steps: allDone,
+        stepTurnItemId: null,
+        derivedTurnItemId: null,
+        latestTurnItemId: 'turn-2',
+        stepPos: { sequence: 250, ordinal: 50, rowId: 450 },
+        latestTurnPos: { sequence: 200, ordinal: 40, rowId: 400 },
+        latestUserPromptPos: { sequence: 199, ordinal: 39, rowId: 399 }
+      }),
+      false
+    )
+  })
+
+  test('buildCards forwards non-empty taskSteps across all buckets & item cards while omitting empty arrays', () => {
+    const t0 = 1_797_000_000_000
+    const steps = [
+      { title: '步骤一', status: 'done' as const },
+      { title: '步骤二', status: 'in_progress' as const }
+    ]
+    const sWorking = session({ id: 'w-steps', rawState: 'working', updatedAt: t0, taskSteps: steps })
+    const sReview = session({ id: 'r-steps', rawState: 'done', updatedAt: t0, taskSteps: steps })
+    const sSnoozed = session({ id: 'sn-steps', rawState: 'done', updatedAt: t0, taskSteps: steps })
+    const sDone = session({ id: 'd-steps', rawState: 'done', updatedAt: t0, taskSteps: steps })
+    const sEmpty = session({ id: 'no-steps', rawState: 'working', updatedAt: t0, taskSteps: [] })
+    const sBot = session({
+      id: 'bot-chat-1',
+      rawState: 'waiting',
+      isBotChat: true,
+      botName: '工程助手',
+      repo: 'Bots',
+      workspace: '工程助手',
+      updatedAt: t0,
+      taskSteps: steps
+    })
+    const nyItem: NeedsYouItem = {
+      id: 'item:150',
+      number: 150,
+      uid: 'uid-150',
+      title: '拍板任务步骤卡片',
+      botName: '工程助手',
+      chatId: 'bot-chat-1',
+      questions: [{ prompt: '确认上线吗？', options: [{ label: '上线' }] }],
+      updatedAt: t0,
+      version: 1
+    }
+
+    let store = reconcileSessions(emptyStore(), [sWorking, sReview, sSnoozed, sDone, sEmpty, sBot], {
+      now: t0 + 1000,
+      seedExistingDoneOnFirstRun: false
+    }).store
+    store = snoozeCard(store, sSnoozed, 'until_new_reply', t0 + 2000)
+    store = markCardDone(store, sDone, t0 + 3000)
+
+    const { cards } = buildCards(store, [sWorking, sReview, sSnoozed, sDone, sEmpty, sBot], [], [nyItem])
+    const byId = new Map(cards.map((c) => [c.id, c]))
+
+    assert.deepEqual(byId.get('w-steps')?.taskSteps, steps)
+    assert.deepEqual(byId.get('r-steps')?.taskSteps, steps)
+    assert.deepEqual(byId.get('sn-steps')?.taskSteps, steps)
+    assert.deepEqual(byId.get('d-steps')?.taskSteps, steps)
+    assert.deepEqual(byId.get('item:150')?.taskSteps, steps)
+    assert.equal('taskSteps' in (byId.get('no-steps') ?? {}), false)
+  })
+
+  test('detectSessionInterruption classifies quota/network/cancelled/failed/stalled accurately with zero false positives', () => {
+    // 1. Quota reached (including prioritizing quota over generic failure)
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        turnOutcome: 'failure',
+        lastAssistantMessage: 'Individual quota reached. Please try again later.'
+      })?.kind,
+      'quota'
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        lastAssistantMessage: 'Error 429: rate limit exceeded'
+      })?.label,
+      '配额不足'
+    )
+
+    // 2. Network / restart / timeout
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        turnOutcome: 'failure',
+        lastAssistantMessage: 'There was a network issue. Please try again.'
+      })?.kind,
+      'network'
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        lastAssistantMessage: 'Connection reset due to server restart'
+      })?.label,
+      '网络中断'
+    )
+
+    // 3. Cancelled / interrupted (worktree ps interrupted, DB outcome=cancellation, DB state=interrupted, stopped without reporting)
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        interrupted: true,
+        lastAssistantMessage: ''
+      })?.kind,
+      'cancelled'
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        turnOutcome: 'cancellation',
+        lastAssistantMessage: '部分输出'
+      })?.label,
+      '意外中止'
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        turnState: 'interrupted'
+      })?.kind,
+      'cancelled'
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        lastAssistantMessage: 'Worker stopped without reporting.'
+      })?.kind,
+      'cancelled'
+    )
+
+    // 4. Generic execution failure
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        turnOutcome: 'failure',
+        lastAssistantMessage: 'Unexpected tool crash'
+      })?.kind,
+      'failed'
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        turnOutcome: 'failure'
+      })?.label,
+      '执行失败'
+    )
+
+    // 5. Stalled checklist steps (ONLY when no explicit success outcome and within 12h recency window)
+    const now = 1_797_000_000_000
+    const stalled = detectSessionInterruption({
+      rawState: 'done',
+      lastAssistantMessage: '正在处理中',
+      updatedAt: now - 30 * 60 * 1000,
+      now,
+      taskSteps: [
+        { title: '读取代码', status: 'done' },
+        { title: '写入接口改动', status: 'in_progress' }
+      ]
+    })
+    assert.equal(stalled?.kind, 'stalled')
+    assert.equal(stalled?.label, '步骤中断')
+    assert.equal(stalled?.detail, '写入接口改动')
+
+    // 5b. Explicit success outcome (`turnOutcome`/`mainAgentOutcome`/`dbTurnOutcome === 'success'`) NEVER triggers stalled even with leftover `in_progress` steps
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        turnOutcome: 'success',
+        lastAssistantMessage: '已完成全部配置与校验。',
+        updatedAt: now - 10 * 60 * 1000,
+        now,
+        taskSteps: [
+          { title: '安装工具', status: 'done' },
+          { title: '验证连接状态与权限开关', status: 'in_progress' }
+        ]
+      }),
+      undefined
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        mainAgentOutcome: 'success',
+        lastAssistantMessage: '已完成全部配置与校验。',
+        updatedAt: now - 10 * 60 * 1000,
+        now,
+        taskSteps: [{ title: '收尾步骤', status: 'in_progress' }]
+      }),
+      undefined
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        dbTurnOutcome: 'success',
+        lastAssistantMessage: '已完成全部配置与校验。',
+        updatedAt: now - 10 * 60 * 1000,
+        now,
+        taskSteps: [{ title: '收尾步骤', status: 'in_progress' }]
+      }),
+      undefined
+    )
+    // Strong quota/network system errors still surface even when outcome says success (within 12h)
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        dbTurnOutcome: 'success',
+        lastAssistantMessage: 'Individual quota reached. Please try again later.',
+        updatedAt: now - 10 * 60 * 1000,
+        now
+      })?.kind,
+      'quota'
+    )
+
+    // 5c. 12-hour recency guardrail: stale sessions >12h NEVER report interruption (e.g., 11-day-old cancelled session)
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        interrupted: true,
+        turnOutcome: 'cancellation',
+        lastAssistantMessage: 'Individual quota reached',
+        updatedAt: now - INTERRUPTION_RECENCY_WINDOW_MS - 1,
+        now
+      }),
+      undefined
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        turnOutcome: 'cancellation',
+        updatedAt: now - 11 * 24 * 60 * 60 * 1000,
+        now
+      }),
+      undefined
+    )
+    // Within 12h still triggers normally
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        turnOutcome: 'cancellation',
+        updatedAt: now - INTERRUPTION_RECENCY_WINDOW_MS + 60_000,
+        now
+      })?.kind,
+      'cancelled'
+    )
+    // Exception: active unclosed openDispatchId preserves interruption detection within 24h cap, then expires
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        turnOutcome: 'cancellation',
+        openDispatchId: 'ctx_active_worker',
+        updatedAt: now - INTERRUPTION_RECENCY_WINDOW_MS - 2 * 60 * 60 * 1000,
+        now
+      })?.kind,
+      'cancelled'
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        turnOutcome: 'cancellation',
+        openDispatchId: 'ctx_ancient_worker',
+        updatedAt: now - OPEN_DISPATCH_INTERRUPTION_WINDOW_MS - 1,
+        now
+      }),
+      undefined
+    )
+
+    // 6. Zero false positives: working, active children, waiting/blocked, normal done, or long technical reply mentioning rate limit / network error
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'working',
+        interrupted: true,
+        turnOutcome: 'failure',
+        lastAssistantMessage: 'Individual quota reached'
+      }),
+      undefined
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        activeChildCount: 1,
+        interrupted: true
+      }),
+      undefined
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'waiting',
+        taskSteps: [{ title: '等待确认', status: 'in_progress' }]
+      }),
+      undefined
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'blocked',
+        taskSteps: [{ title: '等待审批', status: 'in_progress' }]
+      }),
+      undefined
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        turnOutcome: 'success',
+        lastAssistantMessage: '已完成全部修改，所有单测全绿。',
+        taskSteps: [
+          { title: '实现功能', status: 'done' },
+          { title: '运行单测', status: 'done' }
+        ]
+      }),
+      undefined
+    )
+    assert.equal(
+      detectSessionInterruption({
+        rawState: 'done',
+        turnOutcome: 'success',
+        lastAssistantMessage:
+          '已完成重试中间件重构，现在可以优雅处理 network error、connection reset 和 rate limit 场景：\n```ts\nretry({ onError: "network error" })\n```\n已验证所有单元测试通过。'
+      }),
+      undefined
+    )
+  })
+
+  test('applyWorktreeHierarchy populates interruption from worktree ps and openDispatchId only for unclosed workers', () => {
+    const sOpen = session({
+      id: 'chat:orca_session_id:11111111-1111-4111-8111-111111111111',
+      rawState: 'done',
+      paneKey: 'pane-open',
+      lastAssistantMessage: 'Individual quota reached'
+    })
+    const sClosed = session({
+      id: 'chat:orca_session_id:22222222-2222-4222-8222-222222222222',
+      rawState: 'done',
+      paneKey: 'pane-closed',
+      lastAssistantMessage: '全部完成。'
+    })
+
+    const enriched = applyWorktreeHierarchy(
+      [sOpen, sClosed],
+      [
+        {
+          repo: 'orca-triage-inbox',
+          agents: [
+            {
+              orcaSessionId: sOpen.id,
+              paneKey: 'pane-open',
+              state: 'done',
+              interrupted: true,
+              mainAgent: { state: 'interrupted', outcome: 'failure' }
+            },
+            {
+              orcaSessionId: sClosed.id,
+              paneKey: 'pane-closed',
+              state: 'done',
+              interrupted: false,
+              mainAgent: { state: 'completed', outcome: 'success' }
+            }
+          ]
+        }
+      ],
+      [],
+      10_000,
+      [
+        {
+          dispatchId: 'ctx_open_123',
+          dispatchStatus: 'open',
+          workerState: 'interrupted',
+          resource: { endpointIncarnation: 'structured:11111111-1111-4111-8111-111111111111' }
+        },
+        {
+          dispatchId: 'ctx_closed_456',
+          dispatchStatus: 'closed',
+          workerState: 'settled',
+          resource: { endpointIncarnation: 'structured:22222222-2222-4222-8222-222222222222' }
+        }
+      ]
+    )
+
+    const openHit = enriched.find((s) => s.paneKey === 'pane-open')
+    const closedHit = enriched.find((s) => s.paneKey === 'pane-closed')
+    assert.equal(openHit?.interruption?.kind, 'quota')
+    assert.equal(openHit?.interruption?.label, '配额不足')
+    assert.equal(openHit?.openDispatchId, 'ctx_open_123')
+    assert.equal(closedHit?.interruption, undefined)
+    assert.equal(closedHit?.openDispatchId, undefined)
+    assert.equal(isWorkerDispatchClosed({ dispatchStatus: 'closed' }), true)
+    assert.equal(isWorkerDispatchClosed({ dispatchStatus: 'open', workerState: 'running' }), false)
+  })
+
+  test('interrupted subordinate worker surfaces in review instead of hiding, stays done after manual complete, and wakes on new interruption', () => {
+    const t0 = 1_798_000_000_000
+    const workerRunning = session({
+      id: 'worker-int-1',
+      rawState: 'working',
+      isSupervisedWorker: true,
+      isDispatchedWorkerPrompt: true,
+      hasLiveParent: true,
+      lastAssistantMessage: '',
+      updatedAt: t0
+    })
+    const step1 = reconcileSessions(emptyStore(), [workerRunning], { now: t0, seedExistingDoneOnFirstRun: true })
+    assert.equal(step1.store.records['worker-int-1'].bucket, 'working')
+
+    // Worker hits quota/restart interruption with empty reply -> MUST NOT hide via Rule C or !normHash; surfaces in review!
+    const workerInterrupted: LiveSession = {
+      ...workerRunning,
+      rawState: 'done',
+      updatedAt: t0 + 5_000,
+      lastAssistantMessage: '',
+      interruption: { kind: 'cancelled', label: '意外中止' }
+    }
+    const step2 = reconcileSessions(step1.store, [workerInterrupted], {
+      now: t0 + 5_000,
+      seedExistingDoneOnFirstRun: true
+    })
+    assert.equal(step2.store.records['worker-int-1'].bucket, 'review')
+    assert.equal(step2.newlyInReview.length, 1)
+
+    const builtReview = buildCards(step2.store, [workerInterrupted], [])
+    assert.equal(builtReview.counts.review, 1)
+    assert.equal(builtReview.cards[0]?.id, 'worker-int-1')
+    assert.equal(builtReview.cards[0]?.interruption?.kind, 'cancelled')
+
+    // User manually clicks Complete to dismiss this interruption -> moves to done and MUST NOT resurrect on subsequent polls!
+    const doneStore = markCardDone(step2.store, workerInterrupted, t0 + 10_000)
+    assert.equal(doneStore.records['worker-int-1'].bucket, 'done')
+
+    const pollSame = reconcileSessions(doneStore, [workerInterrupted], {
+      now: t0 + 20_000,
+      seedExistingDoneOnFirstRun: true
+    })
+    assert.equal(pollSame.store.records['worker-int-1'].bucket, 'done')
+    assert.equal(pollSame.newlyInReview.length, 0)
+    assert.equal(pollSame.dirty, false)
+
+    // Subsequent brand-new interruption on the same session resurfaces cleanly in review.
+    const workerNewFailure: LiveSession = {
+      ...workerInterrupted,
+      updatedAt: t0 + 30_000,
+      lastAssistantMessage: 'Individual quota reached',
+      interruption: { kind: 'quota', label: '配额不足', detail: 'Individual quota reached' }
+    }
+    const pollNewInt = reconcileSessions(pollSame.store, [workerNewFailure], {
+      now: t0 + 30_000,
+      seedExistingDoneOnFirstRun: true
+    })
+    assert.equal(pollNewInt.store.records['worker-int-1'].bucket, 'review')
+    assert.equal(pollNewInt.newlyInReview.length, 1)
+  })
+
+  test('reconcileSessions auto-cleans stale >12h historical review records resurrected by v0.6.5 while preserving genuine review and manual reopen', () => {
+    const H = 60 * 60 * 1000
+    const now = 1_797_014_800_000
+    const elevenDaysAgo = now - 11 * 24 * H
+
+    // 1. Reproduce 894ca137: was done 11 days ago, pushed into `review` by v0.6.5 false interruption with ackCursor intact & completedAt=null
+    const staleSess = session({
+      id: '894ca137-9374-44d0-9915-0e034f767cec',
+      rawState: 'done',
+      updatedAt: elevenDaysAgo,
+      lastAssistantMessage: '检测到这是 Shiponce 派生项目。'
+    })
+    const v065FalseReviewStore = reconcileSessions(
+      markCardDone(emptyStore(), staleSess, elevenDaysAgo + 5_000),
+      [{ ...staleSess, interruption: { kind: 'cancelled', label: '意外中止' } }],
+      { now: now - 60_000, seedExistingDoneOnFirstRun: true }
+    ).store
+    assert.equal(v065FalseReviewStore.records[staleSess.id].bucket, 'review')
+    assert.equal(v065FalseReviewStore.records[staleSess.id].completedAt, null)
+    assert.equal(v065FalseReviewStore.records[staleSess.id].manualReopenAt, null)
+
+    // Upgrading to v0.6.6: interruption is no longer detected -> reconcileSessions cleanly converges it back to `done`!
+    const cleaned = reconcileSessions(v065FalseReviewStore, [staleSess], {
+      now,
+      seedExistingDoneOnFirstRun: true
+    })
+    assert.equal(cleaned.store.records[staleSess.id].bucket, 'done')
+    assert.ok(cleaned.store.records[staleSess.id].completedAt)
+    assert.equal(cleaned.newlyInReview.length, 0)
+
+    // 2. Genuine overnight unreviewed card (>12h old, never acked, entered review right when finished) MUST stay in review!
+    const overnightSess = session({
+      id: 'overnight-real-review',
+      rawState: 'done',
+      updatedAt: now - 14 * H,
+      lastAssistantMessage: '昨晚已写完方案，等你早上审查。'
+    })
+    const overnightWorking = reconcileSessions(
+      emptyStore(),
+      [{ ...overnightSess, rawState: 'working', lastAssistantMessage: '' }],
+      { now: now - 14 * H - 60_000, seedExistingDoneOnFirstRun: true }
+    ).store
+    const overnightReview = reconcileSessions(overnightWorking, [overnightSess], {
+      now: now - 14 * H,
+      seedExistingDoneOnFirstRun: true
+    }).store
+    assert.equal(overnightReview.records[overnightSess.id].bucket, 'review')
+
+    const afterMorningPoll = reconcileSessions(overnightReview, [overnightSess], {
+      now,
+      seedExistingDoneOnFirstRun: true
+    })
+    assert.equal(afterMorningPoll.store.records[overnightSess.id].bucket, 'review')
+
+    // 3. Manually reopened >12h historical session (`manualReopenAt != null`) MUST stay in review!
+    const reopenedStore = reopenCardToReview(cleaned.store, staleSess, now - 10_000)
+    const afterReopenPoll = reconcileSessions(reopenedStore, [staleSess], {
+      now,
+      seedExistingDoneOnFirstRun: true
+    })
+    assert.equal(afterReopenPoll.store.records[staleSess.id].bucket, 'review')
   })
 })

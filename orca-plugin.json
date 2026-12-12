@@ -2,9 +2,51 @@
   "manifestVersion": 2,
   "id": "triage-inbox",
   "name": "Orca Board Pro",
-  "version": "0.5.0",
+  "version": "0.6.10",
   "icon": "assets/icon.png",
-  "description": "Orca Board Pro — 三合一 Agent 指挥中心：审查看板（Needs you 原地拍板 + 父子拓扑树 + 60fps 滚轮数字）、按天工作日志与轻量待办派单看板。",
+  "cover": {
+    "path": "assets/store/cover.png",
+    "alt": "Orca Board Pro: four-in-one multi-agent command center for Orca featuring the review inbox, live task steps, modern command room, and daily AI worklog summary"
+  },
+  "screenshots": [
+    {
+      "path": "assets/store/review-dark.png",
+      "alt": "Orca Board Pro sidebar in dark theme showing Needs you decision cards, in-progress live task steps, and the daily timeline worklog",
+      "caption": "审查看板、进行中实时步骤与按天时间轴日志",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/store/review-light.png",
+      "alt": "Orca Board Pro sidebar in light theme showing Needs you decision cards, in-progress subtasks with live task steps, and the daily timeline worklog",
+      "caption": "审查看板、进行中实时步骤与按天时间轴日志",
+      "theme": "light"
+    },
+    {
+      "path": "assets/store/command-room-dark.png",
+      "alt": "Orca Board Pro full-width Command Room in dark theme displaying Bots Hall and six project office rooms with live working and waiting agent desks",
+      "caption": "现代换肤指挥室与项目办公室",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/store/command-room-light.png",
+      "alt": "Orca Board Pro full-width Command Room in light theme displaying Bots Hall and six project office rooms with live working and waiting agent desks",
+      "caption": "现代换肤指挥室与项目办公室",
+      "theme": "light"
+    },
+    {
+      "path": "assets/store/ai-summary-dark.png",
+      "alt": "Orca Board Pro AI Worklog Summary in dark theme with multi-range filters, KPI counters, interactive statechart flow, and project output breakdown table",
+      "caption": "多维度 AI 总结报告与交互式状态流转图",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/store/ai-summary-light.png",
+      "alt": "Orca Board Pro AI Worklog Summary in light theme with multi-range filters, KPI counters, interactive statechart flow, and project output breakdown table",
+      "caption": "多维度 AI 总结报告与交互式状态流转图",
+      "theme": "light"
+    }
+  ],
+  "description": "Orca Board Pro — 四合一 Agent 指挥中心：审查看板（Needs you 原地拍板 + 进行中实时步骤 + 后台 AI 语义改标题）、现代指挥室（Bot 拓扑总览 + 项目办公室）、按天日志与 AI Statechart 总结以及待办派单看板。",
   "license": "MIT",
   "repository": "https://github.com/Chaoc2624/orca-triage-inbox",
   "engines": {
@@ -67,6 +109,10 @@
       {
         "id": "open-hub",
         "title": "Orca Board Pro：打开全屏大看板"
+      },
+      {
+        "id": "retitle-active",
+        "title": "Orca Board Pro：用 AI 重新生成当前会话标题"
       }
     ],
     "keybindings": [
@@ -161,6 +207,56 @@
         "type": "string",
         "default": "",
         "placeholder": "例如：归档项目, 临时草稿"
+      },
+      {
+        "key": "autoTitleEnabled",
+        "title": "后台 AI 自动整理会话标题",
+        "description": "根据前 1–3 轮对话内容自动提炼 8–18 字纯净主题并写回 Orca 标签（不写死日期与分类词，时间由前端动态显示；开启后建议停用旧版 ChatStamp）。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "titleProvider",
+        "title": "AI 改标题模型通道",
+        "description": "默认优先调用本机已登录的轻量 CLI（Claude Haiku -> Codex，零 API Key），也可切换为自定义 OpenAI 兼容接口。",
+        "type": "string",
+        "default": "auto",
+        "enum": [
+          "auto",
+          "claude",
+          "codex",
+          "openai-compatible"
+        ],
+        "enumLabels": [
+          "自动（本机 Claude Haiku 优先，回退 Codex）",
+          "本机 Claude CLI",
+          "本机 Codex CLI",
+          "自定义 OpenAI 兼容 API"
+        ]
+      },
+      {
+        "key": "titleModel",
+        "title": "AI 改标题模型名（可选）",
+        "description": "留空使用通道默认轻量模型（如 haiku / gpt-4o-mini）；可按需指定其他模型名。",
+        "type": "string",
+        "default": "",
+        "placeholder": "例如：haiku 或 deepseek-chat"
+      },
+      {
+        "key": "titleApiBaseUrl",
+        "title": "自定义 API Base URL（仅 OpenAI 兼容通道）",
+        "description": "选择自定义 OpenAI 兼容 API 时填写，例如 https://api.openai.com/v1。",
+        "type": "string",
+        "default": "",
+        "placeholder": "https://api.openai.com/v1"
+      },
+      {
+        "key": "titleApiKey",
+        "title": "自定义 API Key（仅 OpenAI 兼容通道）",
+        "description": "选择自定义 OpenAI 兼容 API 时填写，仅保存在本机插件配置中。",
+        "type": "string",
+        "default": "",
+        "placeholder": "sk-..."
       }
     ]
   },

@@ -41,8 +41,12 @@ export interface StoredSessionRecord {
   workingSinceAt?: number | null
   reviewSinceAt: number | null
   completedAt: number | null
+  /** Epoch ms when the user explicitly archived this `done` session out of the main Done list; cleared on new activity. */
+  archivedAt?: number | null
   /** Monotonic read/ack cursor; NEVER cleared once set. */
   ackCursor: AckCursor | null
+  /** Signature of the last interruption explicitly acknowledged by the user (`markCardDone` / `snoozeCard` / initial seed). */
+  ackedInterruptionSig?: string | null
   /** Active snooze policy when bucket === 'snoozed' (also preserved across transient working flickers). */
   snooze?: StoredSnooze | null
   /** Legacy compatibility mirror for inspection/tests. */
@@ -105,6 +109,7 @@ export interface ClearNonBlockingOutcome {
 export const PRUNE_AFTER_MS = 90 * 24 * 60 * 60 * 1000
 export const COMPACT_AFTER_MS = 7 * 24 * 60 * 60 * 1000
 export const HEARTBEAT_PERSIST_INTERVAL_MS = 12 * 60 * 60 * 1000
+export const STALE_INTERRUPTION_REVIEW_MS = 12 * 60 * 60 * 1000
 export const DEFAULT_MIGRATION_STALE_REVIEW_MS = 24 * 60 * 60 * 1000
 export const MIGRATION_RESURRECTION_LAG_MS = 10 * 60 * 1000
 export const MIGRATION_OFFLINE_STALE_MS = 2 * 60 * 60 * 1000
@@ -150,6 +155,13 @@ export function normalizeReplyHash(text: string | null | undefined): string {
     .trim()
   if (!normalized || /^NO_REPLY$/i.test(normalized)) return ''
   return hashText(normalized)
+}
+
+/** Stable signature for a detected session interruption so acknowledged interruptions never resurrect until a new turn/interruption occurs. */
+export function interruptionSignature(session: LiveSession): string | null {
+  if (!session.interruption) return null
+  const normHash = normalizeReplyHash(session.lastAssistantMessage)
+  return `${session.interruption.kind}|${session.updatedAt || 0}|${normHash}`
 }
 
 export function mergeAckCursor(
@@ -250,7 +262,11 @@ export function normalizeRecord(raw: unknown): StoredSessionRecord | null {
     workingSinceAt: typeof r.workingSinceAt === 'number' && Number.isFinite(r.workingSinceAt) ? r.workingSinceAt : null,
     reviewSinceAt: typeof r.reviewSinceAt === 'number' ? r.reviewSinceAt : null,
     completedAt: typeof r.completedAt === 'number' ? r.completedAt : null,
+    archivedAt:
+      typeof r.archivedAt === 'number' && Number.isFinite(r.archivedAt) && r.archivedAt > 0 ? r.archivedAt : null,
     ackCursor,
+    ackedInterruptionSig:
+      typeof r.ackedInterruptionSig === 'string' && r.ackedInterruptionSig ? r.ackedInterruptionSig : null,
     snooze,
     completedTurnAt: ackCursor?.turnAt ?? (typeof r.completedTurnAt === 'number' ? r.completedTurnAt : null),
     completedReplyHash: ackCursor?.replyHash ?? (typeof r.completedReplyHash === 'string' ? r.completedReplyHash : null),
@@ -264,7 +280,8 @@ export function normalizeRecord(raw: unknown): StoredSessionRecord | null {
       typeof r.waitingChildrenBaseReplyHash === 'string' ? r.waitingChildrenBaseReplyHash : null,
     childrenClearedAt: typeof r.childrenClearedAt === 'number' ? r.childrenClearedAt : null,
     lastPromptHash: typeof r.lastPromptHash === 'string' ? r.lastPromptHash : null,
-    lastHumanPromptAt: typeof r.lastHumanPromptAt === 'number' ? r.lastHumanPromptAt : null,
+    lastHumanPromptAt:
+      typeof r.lastHumanPromptAt === 'number' && Number.isFinite(r.lastHumanPromptAt) ? r.lastHumanPromptAt : null,
     pendingHumanTurn: Boolean(r.pendingHumanTurn),
     agentDelegatedPromptHash: typeof r.agentDelegatedPromptHash === 'string' ? r.agentDelegatedPromptHash : null,
     manualReopenAt: typeof r.manualReopenAt === 'number' ? r.manualReopenAt : null,
@@ -513,11 +530,14 @@ function compactOfflineDoneRecord(rec: StoredSessionRecord): StoredSessionRecord
     lastReplyHash: anchorCursor.replyHash || rec.lastReplyHash || '',
     reviewSinceAt: null,
     completedAt: rec.completedAt ?? (rec.lastUpdatedAt > 0 ? rec.lastUpdatedAt : rec.lastSeenAt),
+    ...(rec.archivedAt ? { archivedAt: rec.archivedAt } : {}),
+    ...(rec.lastHumanPromptAt ? { lastHumanPromptAt: rec.lastHumanPromptAt } : {}),
     ackCursor: {
       replyHash: anchorCursor.replyHash,
       ...(anchorCursor.rawReplyHash ? { rawReplyHash: anchorCursor.rawReplyHash } : {}),
       turnAt: anchorCursor.turnAt
     },
+    ...(rec.ackedInterruptionSig ? { ackedInterruptionSig: rec.ackedInterruptionSig } : {}),
     ...(rec.title ? { title: rec.title } : {}),
     compacted: true,
     lastSeenAt: rec.lastSeenAt
@@ -559,7 +579,9 @@ function isRecordSemanticallyEqual(a: StoredSessionRecord, b: StoredSessionRecor
     (a.workingSinceAt ?? null) === (b.workingSinceAt ?? null) &&
     (a.reviewSinceAt ?? null) === (b.reviewSinceAt ?? null) &&
     (a.completedAt ?? null) === (b.completedAt ?? null) &&
+    (a.archivedAt ?? null) === (b.archivedAt ?? null) &&
     ackCursorEqual(a.ackCursor, b.ackCursor) &&
+    (a.ackedInterruptionSig ?? null) === (b.ackedInterruptionSig ?? null) &&
     snoozeEqual(a.snooze, b.snooze) &&
     (a.pendingReplyAt ?? null) === (b.pendingReplyAt ?? null) &&
     (a.pendingBaseUpdatedAt ?? null) === (b.pendingBaseUpdatedAt ?? null) &&
@@ -774,7 +796,7 @@ export function reconcileSessions(
     const normHash = normalizeReplyHash(s.lastAssistantMessage)
     const rawHash = isSilentReply(s.lastAssistantMessage) ? '' : hashText(s.lastAssistantMessage)
     const activeChildren = s.activeChildCount ?? 0
-    const { promptHash, humanPromptAt, pendingHumanTurn, agentDelegatedPromptHash, manualReopenAt } =
+    const { promptHash, humanPromptAt, pendingHumanTurn, agentDelegatedPromptHash, manualReopenAt, promptChanged } =
       computeHumanTurnTracking(s, old, options.now)
     const promptMeta = {
       lastPromptHash: promptHash,
@@ -784,10 +806,16 @@ export function reconcileSessions(
       manualReopenAt
     }
     const preservedCursor = old?.ackCursor ? { ...old.ackCursor } : null
+    const preservedAckedInterruptionSig = old?.ackedInterruptionSig ?? null
+    const curInterruptionSig = interruptionSignature(s)
+    const hasUnackedInterruption = Boolean(
+      curInterruptionSig && preservedAckedInterruptionSig !== curInterruptionSig
+    )
+    const preservedArchivedAt = old?.archivedAt ?? null
     const baseTitle = (s.title || '').trim() || old?.title
     let record: StoredSessionRecord
 
-    // Rule A: Blocked / waiting ALWAYS needs human decision immediately (clears snooze, preserves ackCursor).
+    // Rule A: Blocked / waiting ALWAYS needs human decision immediately (clears snooze & archive, preserves ackCursor).
     if (s.rawState === 'blocked' || s.rawState === 'waiting') {
       const enteredReview = !old || old.bucket !== 'review'
       record = {
@@ -799,7 +827,9 @@ export function reconcileSessions(
         workingSinceAt: null,
         reviewSinceAt: old?.bucket === 'review' ? (old.reviewSinceAt ?? options.now) : options.now,
         completedAt: null,
+        archivedAt: null,
         ackCursor: preservedCursor,
+        ackedInterruptionSig: preservedAckedInterruptionSig,
         snooze: null,
         completedTurnAt: preservedCursor?.turnAt ?? null,
         completedReplyHash: preservedCursor?.replyHash ?? null,
@@ -817,6 +847,15 @@ export function reconcileSessions(
     // CRITICAL: NEVER clear `ackCursor` or `snooze` during transient working states!
     if (s.rawState === 'working' || activeChildren > 0) {
       const waitingOnly = s.rawState !== 'working' && activeChildren > 0
+      const hasNewHumanInput =
+        s.rawState === 'working' &&
+        Boolean((s.prompt || '').trim()) &&
+        !s.promptMailType &&
+        !s.isDispatchedWorkerPrompt &&
+        !agentDelegatedPromptHash &&
+        (promptChanged ||
+          Boolean(s.stateStartedAt && s.stateStartedAt > (preservedArchivedAt ?? 0)) ||
+          !old?.lastPromptHash)
       const stableWorkingSinceAt =
         old?.bucket === 'working' && old.workingSinceAt && old.workingSinceAt > 0
           ? old.workingSinceAt
@@ -834,7 +873,9 @@ export function reconcileSessions(
         workingSinceAt: stableWorkingSinceAt,
         reviewSinceAt: old?.reviewSinceAt ?? null,
         completedAt: null,
+        archivedAt: hasNewHumanInput ? null : preservedArchivedAt,
         ackCursor: preservedCursor,
+        ackedInterruptionSig: preservedAckedInterruptionSig,
         snooze: old?.snooze ? { ...old.snooze } : null,
         completedTurnAt: preservedCursor?.turnAt ?? null,
         completedReplyHash: preservedCursor?.replyHash ?? null,
@@ -856,7 +897,11 @@ export function reconcileSessions(
     // From here on: s.rawState === 'done' AND activeChildren === 0.
 
     // Rule C: Subordinate worker or Bot/upstream-delegated turn -> reviewed by its Bot/coordinator.
-    if (isAgentReviewedTurn(s, humanPromptAt, pendingHumanTurn, manualReopenAt, Boolean(agentDelegatedPromptHash))) {
+    // EXCEPTION: An abnormally interrupted subordinate worker MUST surface in `review` until the user explicitly completes or resumes it!
+    if (
+      !hasUnackedInterruption &&
+      isAgentReviewedTurn(s, humanPromptAt, pendingHumanTurn, manualReopenAt, Boolean(agentDelegatedPromptHash))
+    ) {
       const cursor = makeAckCursorForSession(s, preservedCursor, options.now)
       record = {
         id: s.id,
@@ -867,7 +912,9 @@ export function reconcileSessions(
         workingSinceAt: null,
         reviewSinceAt: null,
         completedAt: old?.completedAt ?? (s.updatedAt > 0 ? s.updatedAt : options.now),
+        archivedAt: preservedArchivedAt,
         ackCursor: cursor,
+        ackedInterruptionSig: curInterruptionSig ?? preservedAckedInterruptionSig,
         snooze: null,
         completedTurnAt: cursor.turnAt,
         completedReplyHash: cursor.replyHash,
@@ -884,7 +931,11 @@ export function reconcileSessions(
     if (!old) {
       const isStaleHistoricalRediscovery =
         options.seedExistingDoneOnFirstRun && s.updatedAt > 0 && options.now - s.updatedAt > STALE_DISCOVERY_MS
-      if ((isFirstRun && options.seedExistingDoneOnFirstRun) || !normHash || isStaleHistoricalRediscovery) {
+      if (
+        (isFirstRun && options.seedExistingDoneOnFirstRun) ||
+        (!normHash && !hasUnackedInterruption) ||
+        isStaleHistoricalRediscovery
+      ) {
         const cursor = makeAckCursorForSession(s, null, options.now)
         record = {
           id: s.id,
@@ -895,6 +946,7 @@ export function reconcileSessions(
           reviewSinceAt: null,
           completedAt: s.updatedAt > 0 ? s.updatedAt : options.now,
           ackCursor: cursor,
+          ackedInterruptionSig: curInterruptionSig,
           snooze: null,
           completedTurnAt: cursor.turnAt,
           completedReplyHash: cursor.replyHash,
@@ -914,6 +966,7 @@ export function reconcileSessions(
           reviewSinceAt: s.updatedAt > 0 ? s.updatedAt : options.now,
           completedAt: null,
           ackCursor: null,
+          ackedInterruptionSig: null,
           snooze: null,
           completedTurnAt: null,
           completedReplyHash: null,
@@ -931,7 +984,7 @@ export function reconcileSessions(
         turnAt: Math.max(old.completedTurnAt || 0, old.lastUpdatedAt || 0),
         promptHash: old.lastPromptHash ?? null
       }
-      if (hasGenuineNewReply(s, normHash, rawHash, effectiveCursor)) {
+      if (hasGenuineNewReply(s, normHash, rawHash, effectiveCursor) || hasUnackedInterruption) {
         record = {
           ...old,
           bucket: 'review',
@@ -940,7 +993,9 @@ export function reconcileSessions(
           lastReplyHash: normHash,
           reviewSinceAt: s.updatedAt > 0 ? s.updatedAt : options.now,
           completedAt: null,
+          archivedAt: null,
           ackCursor: effectiveCursor,
+          ackedInterruptionSig: preservedAckedInterruptionSig,
           snooze: null,
           completedTurnAt: effectiveCursor.turnAt,
           completedReplyHash: effectiveCursor.replyHash,
@@ -957,7 +1012,9 @@ export function reconcileSessions(
           bucket: 'done',
           lastRawState: 'done',
           lastUpdatedAt: s.updatedAt,
+          archivedAt: preservedArchivedAt,
           ackCursor: effectiveCursor,
+          ackedInterruptionSig: preservedAckedInterruptionSig,
           snooze: null,
           ...promptMeta,
           ...(baseTitle ? { title: baseTitle } : {}),
@@ -977,7 +1034,7 @@ export function reconcileSessions(
           }
         : preservedCursor
       const gotNewReply = hasGenuineNewReply(s, normHash, rawHash, snoozeCursor)
-      if (!snooze || snoozeExpired || gotNewReply) {
+      if (!snooze || snoozeExpired || gotNewReply || hasUnackedInterruption) {
         record = {
           ...old,
           bucket: 'review',
@@ -986,7 +1043,9 @@ export function reconcileSessions(
           lastReplyHash: normHash,
           reviewSinceAt: options.now,
           completedAt: null,
+          archivedAt: null,
           ackCursor: preservedCursor,
+          ackedInterruptionSig: preservedAckedInterruptionSig,
           snooze: null,
           ...clearPendingFields(),
           ...promptMeta,
@@ -1001,7 +1060,9 @@ export function reconcileSessions(
           lastRawState: 'done',
           lastUpdatedAt: s.updatedAt,
           lastReplyHash: normHash,
+          archivedAt: null,
           ackCursor: preservedCursor,
+          ackedInterruptionSig: preservedAckedInterruptionSig,
           snooze,
           ...clearPendingFields(),
           ...promptMeta,
@@ -1013,8 +1074,10 @@ export function reconcileSessions(
       if (old.waitingForChildren) {
         const gotFinalReply = hasReplyTextChanged(normHash, old.waitingChildrenBaseReplyHash)
         const clearedAt = old.childrenClearedAt ?? options.now
-        if (gotFinalReply) {
-          const fallback = shouldRestoreSnoozeOrDone(s, old, normHash, rawHash, options.now)
+        if (gotFinalReply || hasUnackedInterruption) {
+          const fallback = hasUnackedInterruption
+            ? null
+            : shouldRestoreSnoozeOrDone(s, old, normHash, rawHash, options.now)
           if (fallback === 'done' || fallback === 'snoozed') {
             record = {
               ...old,
@@ -1024,7 +1087,9 @@ export function reconcileSessions(
               lastReplyHash: normHash,
               reviewSinceAt: null,
               completedAt: fallback === 'done' ? (old.completedAt ?? options.now) : null,
+              archivedAt: fallback === 'done' ? preservedArchivedAt : null,
               ackCursor: preservedCursor,
+              ackedInterruptionSig: preservedAckedInterruptionSig,
               snooze: fallback === 'snoozed' ? old.snooze ?? null : null,
               ...clearPendingFields(),
               ...promptMeta,
@@ -1040,7 +1105,9 @@ export function reconcileSessions(
               lastReplyHash: normHash,
               reviewSinceAt: options.now,
               completedAt: null,
+              archivedAt: null,
               ackCursor: preservedCursor,
+              ackedInterruptionSig: preservedAckedInterruptionSig,
               snooze: null,
               ...clearPendingFields(),
               ...promptMeta,
@@ -1055,6 +1122,7 @@ export function reconcileSessions(
             bucket: 'working',
             lastRawState: 'done',
             ackCursor: preservedCursor,
+            ackedInterruptionSig: preservedAckedInterruptionSig,
             childrenClearedAt: clearedAt,
             ...promptMeta,
             ...(baseTitle ? { title: baseTitle } : {}),
@@ -1075,7 +1143,9 @@ export function reconcileSessions(
               lastReplyHash: normHash,
               reviewSinceAt: null,
               completedAt: targetBucket === 'done' ? (old.completedAt ?? options.now) : null,
+              archivedAt: targetBucket === 'done' ? preservedArchivedAt : null,
               ackCursor: cursor,
+              ackedInterruptionSig: preservedAckedInterruptionSig,
               snooze: targetBucket === 'snoozed' ? old.snooze ?? null : null,
               ...clearPendingFields(),
               ...promptMeta,
@@ -1091,7 +1161,9 @@ export function reconcileSessions(
               lastReplyHash: normHash,
               reviewSinceAt: old.reviewSinceAt ?? (s.updatedAt > 0 ? s.updatedAt : options.now),
               completedAt: null,
+              archivedAt: null,
               ackCursor: preservedCursor,
+              ackedInterruptionSig: preservedAckedInterruptionSig,
               snooze: null,
               ...clearPendingFields(),
               ...promptMeta,
@@ -1103,7 +1175,12 @@ export function reconcileSessions(
         }
       } else if (old.pendingReplyAt != null) {
         const gotNewReply = hasReplyTextChanged(normHash, old.pendingBaseReplyHash)
-        if (gotNewReply) {
+        const gotNewInterruption = Boolean(
+          hasUnackedInterruption &&
+            (s.updatedAt > (old.pendingBaseUpdatedAt ?? 0) ||
+              (normHash !== '' && normHash !== (old.pendingBaseReplyHash ?? '')))
+        )
+        if (gotNewReply || gotNewInterruption) {
           record = {
             ...old,
             bucket: 'review',
@@ -1112,7 +1189,9 @@ export function reconcileSessions(
             lastReplyHash: normHash,
             reviewSinceAt: options.now,
             completedAt: null,
+            archivedAt: null,
             ackCursor: preservedCursor,
+            ackedInterruptionSig: preservedAckedInterruptionSig,
             snooze: null,
             ...clearPendingFields(),
             ...promptMeta,
@@ -1125,7 +1204,9 @@ export function reconcileSessions(
             ...old,
             bucket: 'working',
             lastRawState: 'working',
+            archivedAt: null,
             ackCursor: preservedCursor,
+            ackedInterruptionSig: preservedAckedInterruptionSig,
             ...promptMeta,
             ...(baseTitle ? { title: baseTitle } : {}),
             lastSeenAt: options.now
@@ -1139,7 +1220,9 @@ export function reconcileSessions(
             lastUpdatedAt: s.updatedAt,
             lastReplyHash: normHash,
             reviewSinceAt: old.reviewSinceAt ?? (s.updatedAt > 0 ? s.updatedAt : options.now),
+            archivedAt: null,
             ackCursor: preservedCursor,
+            ackedInterruptionSig: preservedAckedInterruptionSig,
             snooze: null,
             ...clearPendingFields(),
             ...promptMeta,
@@ -1149,8 +1232,10 @@ export function reconcileSessions(
         }
       } else {
         // Real working -> done transition (zero active children):
-        // Guard against transient working flicker / NO_REPLY on an already acknowledged or snoozed turn!
-        const fallback = shouldRestoreSnoozeOrDone(s, old, normHash, rawHash, options.now)
+        // Abnormally interrupted turns ALWAYS enter `review` so users can immediately click Resume.
+        const fallback = hasUnackedInterruption
+          ? null
+          : shouldRestoreSnoozeOrDone(s, old, normHash, rawHash, options.now)
         if (fallback === 'done' || fallback === 'snoozed') {
           record = {
             ...old,
@@ -1160,14 +1245,16 @@ export function reconcileSessions(
             lastReplyHash: normHash,
             reviewSinceAt: null,
             completedAt: fallback === 'done' ? (old.completedAt ?? options.now) : null,
+            archivedAt: fallback === 'done' ? preservedArchivedAt : null,
             ackCursor: preservedCursor,
+            ackedInterruptionSig: preservedAckedInterruptionSig,
             snooze: fallback === 'snoozed' ? old.snooze ?? null : null,
             ...clearPendingFields(),
             ...promptMeta,
             ...(baseTitle ? { title: baseTitle } : {}),
             lastSeenAt: options.now
           }
-        } else if (!normHash) {
+        } else if (!normHash && !hasUnackedInterruption) {
           // Silent / NO_REPLY completion without any non-empty message does not create a review card.
           const cursor = makeAckCursorForSession(s, preservedCursor, options.now)
           record = {
@@ -1178,7 +1265,9 @@ export function reconcileSessions(
             lastReplyHash: '',
             reviewSinceAt: null,
             completedAt: old.completedAt ?? options.now,
+            archivedAt: preservedArchivedAt,
             ackCursor: cursor,
+            ackedInterruptionSig: preservedAckedInterruptionSig,
             snooze: null,
             ...clearPendingFields(),
             ...promptMeta,
@@ -1194,7 +1283,9 @@ export function reconcileSessions(
             lastReplyHash: normHash,
             reviewSinceAt: options.now,
             completedAt: null,
+            archivedAt: null,
             ackCursor: preservedCursor,
+            ackedInterruptionSig: preservedAckedInterruptionSig,
             snooze: null,
             ...clearPendingFields(),
             ...promptMeta,
@@ -1206,20 +1297,61 @@ export function reconcileSessions(
       }
     } else {
       // Already in `review`: stay in `review` until explicit complete, snooze, or user reply.
-      const replyChanged = normHash !== '' && normHash !== old.lastReplyHash
-      record = {
-        ...old,
-        bucket: 'review',
-        lastRawState: 'done',
-        lastUpdatedAt: s.updatedAt,
-        lastReplyHash: normHash || old.lastReplyHash,
-        reviewSinceAt: replyChanged ? options.now : (old.reviewSinceAt ?? (s.updatedAt > 0 ? s.updatedAt : options.now)),
-        ackCursor: preservedCursor,
-        snooze: null,
-        ...clearPendingFields(),
-        ...promptMeta,
-        ...(baseTitle ? { title: baseTitle } : {}),
-        lastSeenAt: options.now
+      // Auto-cleanup guard for stale historical records falsely pushed into `review` by v0.6.5 interruption detection:
+      // when a `review` record no longer carries an interruption, is older than 12h, was never manually reopened,
+      // and has `completedAt === null`, converge it back to `done` if its current reply was already acknowledged by
+      // `ackCursor`, is empty/silent, or entered `review` long after the turn (>10m resurrection lag).
+      const isStaleUninterruptedReview =
+        !s.interruption &&
+        s.updatedAt > 0 &&
+        options.now - s.updatedAt > STALE_INTERRUPTION_REVIEW_MS &&
+        !old.manualReopenAt &&
+        old.completedAt === null
+      const alreadyAckedByCursor = Boolean(old.ackCursor && !hasGenuineNewReply(s, normHash, rawHash, old.ackCursor))
+      const resurrectedLongAfterTurn = Boolean(
+        old.reviewSinceAt != null && s.updatedAt > 0 && old.reviewSinceAt - s.updatedAt > MIGRATION_RESURRECTION_LAG_MS
+      )
+      if (isStaleUninterruptedReview && (alreadyAckedByCursor || !normHash || resurrectedLongAfterTurn)) {
+        const cursor = makeAckCursorForSession(s, preservedCursor, options.now)
+        record = {
+          ...old,
+          bucket: 'done',
+          lastRawState: 'done',
+          lastUpdatedAt: s.updatedAt,
+          lastReplyHash: normHash || old.lastReplyHash,
+          workingSinceAt: null,
+          reviewSinceAt: null,
+          completedAt: s.updatedAt > 0 ? s.updatedAt : options.now,
+          archivedAt: preservedArchivedAt,
+          ackCursor: cursor,
+          ackedInterruptionSig: preservedAckedInterruptionSig,
+          snooze: null,
+          completedTurnAt: cursor.turnAt,
+          completedReplyHash: cursor.replyHash,
+          ...clearPendingFields(),
+          ...promptMeta,
+          pendingHumanTurn: false,
+          ...(baseTitle ? { title: baseTitle } : {}),
+          lastSeenAt: options.now
+        }
+      } else {
+        const replyChanged = normHash !== '' && normHash !== old.lastReplyHash
+        record = {
+          ...old,
+          bucket: 'review',
+          lastRawState: 'done',
+          lastUpdatedAt: s.updatedAt,
+          lastReplyHash: normHash || old.lastReplyHash,
+          reviewSinceAt: replyChanged ? options.now : (old.reviewSinceAt ?? (s.updatedAt > 0 ? s.updatedAt : options.now)),
+          archivedAt: null,
+          ackCursor: preservedCursor,
+          ackedInterruptionSig: preservedAckedInterruptionSig,
+          snooze: null,
+          ...clearPendingFields(),
+          ...promptMeta,
+          ...(baseTitle ? { title: baseTitle } : {}),
+          lastSeenAt: options.now
+        }
       }
     }
 
@@ -1286,12 +1418,15 @@ export function markCardDone(
     workingSinceAt: null,
     reviewSinceAt: null,
     completedAt: now,
+    archivedAt: null,
     ackCursor: cursor,
+    ackedInterruptionSig: interruptionSignature(session) ?? existing?.ackedInterruptionSig ?? null,
     snooze: null,
     completedTurnAt: cursor.turnAt,
     completedReplyHash: cursor.replyHash,
     ...clearPendingFields(),
     lastPromptHash: session.prompt?.trim() ? hashText(session.prompt) : (existing?.lastPromptHash ?? null),
+    lastHumanPromptAt: existing?.lastHumanPromptAt ?? (existing?.pendingHumanTurn ? now : null),
     pendingHumanTurn: false,
     manualReopenAt: null,
     title: session.title || existing?.title,
@@ -1337,7 +1472,9 @@ export function snoozeCard(
     workingSinceAt: null,
     reviewSinceAt: existing?.reviewSinceAt ?? null,
     completedAt: null,
+    archivedAt: null,
     ackCursor: existing?.ackCursor ? { ...existing.ackCursor } : null,
+    ackedInterruptionSig: interruptionSignature(session) ?? existing?.ackedInterruptionSig ?? null,
     snooze,
     ...clearPendingFields(),
     lastPromptHash: session.prompt?.trim() ? hashText(session.prompt) : (existing?.lastPromptHash ?? null),
@@ -1382,8 +1519,10 @@ export function reopenCardToReview(
     workingSinceAt: null,
     reviewSinceAt: now,
     completedAt: null,
+    archivedAt: null,
     // Keep monotonic ackCursor intact; `manualReopenAt > ackCursor.turnAt` authorizes review state.
     ackCursor: existing?.ackCursor ? { ...existing.ackCursor } : null,
+    ackedInterruptionSig: null,
     snooze: null,
     ...clearPendingFields(),
     lastPromptHash: session.prompt?.trim() ? hashText(session.prompt) : (existing?.lastPromptHash ?? null),
@@ -1426,7 +1565,9 @@ export function markCardWorking(
     workingSinceAt: now,
     reviewSinceAt: existing?.reviewSinceAt ?? null,
     completedAt: null,
+    archivedAt: null,
     ackCursor: existing?.ackCursor ? { ...existing.ackCursor } : null,
+    ackedInterruptionSig: null,
     snooze: null,
     pendingReplyAt: now,
     pendingBaseUpdatedAt: originalSession.updatedAt,
@@ -1450,6 +1591,54 @@ export function markCardWorking(
     records: {
       ...prev.records,
       [originalSession.id]: nextRecord
+    }
+  }
+}
+
+/**
+ * Explicitly archives a `done` session out of the main Done list while keeping its monotonic `ackCursor`.
+ * Automatically cleared when the session receives a genuine new human message or new assistant reply.
+ */
+export function archiveCard(
+  prevInput: PersistedReviewStore,
+  sessionId: string,
+  now: number
+): PersistedReviewStore {
+  const prev = normalizeStore(prevInput)
+  const existing = prev.records[sessionId]
+  if (!existing || existing.bucket !== 'done') return prev
+  if (existing.archivedAt && existing.archivedAt > 0) return prev
+  return {
+    ...prev,
+    records: {
+      ...prev.records,
+      [sessionId]: {
+        ...existing,
+        archivedAt: now,
+        lastSeenAt: Math.max(existing.lastSeenAt || 0, now)
+      }
+    }
+  }
+}
+
+/** Restores an archived `done` session back into the main Done list. */
+export function unarchiveCard(
+  prevInput: PersistedReviewStore,
+  sessionId: string,
+  now: number
+): PersistedReviewStore {
+  const prev = normalizeStore(prevInput)
+  const existing = prev.records[sessionId]
+  if (!existing || !existing.archivedAt) return prev
+  return {
+    ...prev,
+    records: {
+      ...prev.records,
+      [sessionId]: {
+        ...existing,
+        archivedAt: null,
+        lastSeenAt: Math.max(existing.lastSeenAt || 0, now)
+      }
     }
   }
 }
@@ -1765,10 +1954,12 @@ export function buildCards(
   needsYouItems: readonly NeedsYouItem[] = []
 ): {
   cards: ReviewCard[]
+  archivedCards: ReviewCard[]
   workspaces: WorkspaceOption[]
   counts: { review: number; needsDecision: number; working: number; snoozed: number; done: number }
 } {
   const cards: ReviewCard[] = []
+  const archivedCards: ReviewCard[] = []
   const wsMap = new Map<string, WorkspaceOption>()
   const sessionByBareId = new Map<string, LiveSession>()
   const derivedChildrenByParentBare = new Map<string, LiveSession[]>()
@@ -1815,6 +2006,9 @@ export function buildCards(
       paneKey: matchedSession?.paneKey || '',
       isBotChat: true,
       ...(matchedSession?.isHomeChat ? { isHomeChat: true } : {}),
+      ...(matchedSession?.taskSteps && matchedSession.taskSteps.length > 0
+        ? { taskSteps: matchedSession.taskSteps }
+        : {}),
       botName: item.botName,
       title: item.title,
       replyPreview: compactReply(previewSource, 160),
@@ -1856,6 +2050,21 @@ export function buildCards(
     if (bucket === 'review' && needsYouChatIds.has(bareId(s.id))) {
       continue
     }
+    // Keep `done` focused on top-level human/Bot conversations: hide completed subordinate dispatched workers
+    // that were never directly taken over by a human (they still show under their parent while `working`).
+    const hadHumanInteraction =
+      Boolean(rec?.pendingHumanTurn) ||
+      Boolean(rec?.lastHumanPromptAt && rec.lastHumanPromptAt > 0) ||
+      Boolean(rec?.manualReopenAt && rec.manualReopenAt > 0)
+    const isCompletedSubordinateWorker =
+      bucket === 'done' &&
+      !s.isBotChat &&
+      !hadHumanInteraction &&
+      !s.interruption &&
+      Boolean(s.hasLiveParent || s.isDispatchedWorkerPrompt || s.isSupervisedWorker)
+    if (isCompletedSubordinateWorker) {
+      continue
+    }
     const needsDecision = s.rawState === 'blocked' || s.rawState === 'waiting'
     const waitingForChildren = bucket === 'working' && (activeChildCount > 0 || Boolean(rec?.waitingForChildren))
     const delegatedReviewerName =
@@ -1881,7 +2090,17 @@ export function buildCards(
             .map((c) => c.id)
         : undefined
 
-    cards.push({
+    const workingPhase =
+      bucket === 'working'
+        ? waitingForChildren && s.rawState !== 'working'
+          ? ('waiting_children' as const)
+          : s.activeToolName
+            ? ('executing' as const)
+            : ('thinking' as const)
+        : undefined
+
+    const isArchivedDone = bucket === 'done' && Boolean(rec?.archivedAt && rec.archivedAt > 0)
+    const card: ReviewCard = {
       id: s.id,
       kind: s.kind,
       agent: s.agent,
@@ -1890,6 +2109,13 @@ export function buildCards(
       needsDecision,
       activeChildCount,
       waitingForChildren,
+      ...(workingPhase ? { workingPhase } : {}),
+      ...(bucket === 'working' && s.activeToolName ? { activeToolName: s.activeToolName } : {}),
+      ...(needsDecision && s.pendingQuestions && s.pendingQuestions.length > 0
+        ? { pendingQuestions: s.pendingQuestions }
+        : {}),
+      ...(s.taskSteps && s.taskSteps.length > 0 ? { taskSteps: s.taskSteps } : {}),
+      ...(bucket !== 'working' && s.interruption ? { interruption: s.interruption } : {}),
       ...(delegatedReviewerName ? { delegatedReviewerName } : {}),
       ...(resolvedParentId ? { parentSessionId: resolvedParentId } : {}),
       ...(resolvedParentTitle && resolvedParentId ? { parentSessionTitle: resolvedParentTitle } : {}),
@@ -1913,6 +2139,7 @@ export function buildCards(
           : null,
       reviewSinceAt: rec?.reviewSinceAt ?? null,
       completedAt: rec?.completedAt ?? null,
+      ...(isArchivedDone ? { archivedAt: rec!.archivedAt } : {}),
       snooze:
         bucket === 'snoozed' && rec?.snooze
           ? {
@@ -1921,7 +2148,12 @@ export function buildCards(
               untilAt: rec.snooze.untilAt
             }
           : null
-    })
+    }
+    if (isArchivedDone) {
+      archivedCards.push(card)
+    } else {
+      cards.push(card)
+    }
 
     const ws = wsMap.get(s.workspace) ?? {
       name: s.workspace,
@@ -2027,5 +2259,9 @@ export function buildCards(
     if (c.bucket === 'review' && c.needsDecision) counts.needsDecision += 1
   }
 
-  return { cards: orderedCards, workspaces, counts }
+  archivedCards.sort(
+    (a, b) => (b.archivedAt ?? b.completedAt ?? b.updatedAt) - (a.archivedAt ?? a.completedAt ?? a.updatedAt)
+  )
+
+  return { cards: orderedCards, archivedCards, workspaces, counts }
 }
